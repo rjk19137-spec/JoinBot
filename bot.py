@@ -34,6 +34,7 @@ settings = db["settings"] if db is not None else None
 offset = 0
 poller_started = False
 poller_lock = threading.Lock()
+joinmessage_pending = set()
 
 
 def tg(method, payload=None, timeout=35):
@@ -102,23 +103,29 @@ def handle_admin_message(message):
         send_text(chat_id, "JoinBot is active. It automatically approves join requests in chats where it is added and has the required Telegram permissions. Use /joinmessage to set one global message.")
         return
     if command == "/joinmessage":
+        joinmessage_pending.add(user_id)
         send_text(
             chat_id,
             "Set Join Message\n\nPlease send the message or post you want the bot to send to users after their join requests are approved.\n\nYou can send text, photos, videos, or supported Telegram posts with formatting and inline buttons.\n\nTo disable the join message, send /empty. To cancel, send /cancel.",
         )
         return
     if command == "/cancel":
+        joinmessage_pending.discard(user_id)
         send_text(chat_id, "Cancelled. No changes were made.")
         return
     if command == "/empty":
+        joinmessage_pending.discard(user_id)
         if save_join_message(None):
             send_text(chat_id, "The global join message has been disabled.")
         else:
             send_text(chat_id, "Could not disable the join message. Check that MongoDB is configured and reachable.")
         return
+    if user_id not in joinmessage_pending:
+        return
     # Save the exact source message reference so copyMessage preserves its media,
     # caption/text formatting, and supported inline keyboard.
     if save_join_message({"chat_id": chat_id, "message_id": int(message.get("message_id") or 0), "updated_by": user_id}):
+        joinmessage_pending.discard(user_id)
         send_text(chat_id, "Global join message saved. It will be copied to users after their join requests are approved.")
     else:
         send_text(chat_id, "Could not save the join message. Check that MongoDB is configured and reachable.")
