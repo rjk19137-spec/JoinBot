@@ -226,7 +226,7 @@ def handle_admin_message(message):
     if command == "/setstart":
         with startmessage_lock:
             startmessage_pending.add(user_id)
-        send_text(chat_id, "✦ Set Start Message\\n\\nSend the text for /start. Telegram HTML formatting is supported.\\n\\nAvailable variables:\\n• {mention} — clickable user mention\\n• {bot_mention} — bot name with its Telegram link\\n\\nSend /cancel to cancel.")
+        send_text(chat_id, "✦ Set Start Message\n\nSend a text or media message for /start. Telegram formatting and inline buttons will be preserved.\n\nAvailable variables:\n• {mention} — clickable user mention\n• {bot_mention} — bot name with its Telegram link\n\nSend /cancel to cancel.")
         return
     if command == "/stats":
         stats = mongo_db.stats.find_one({"_id": "global"}) if mongo_ready else {}
@@ -234,12 +234,12 @@ def handle_admin_message(message):
         hours, rem = divmod(uptime, 3600)
         mins = rem // 60
         lines = ["✦ <b>JOINBOT LIVE STATS</b>", "", f"🗄️ Database: {'🟢 Connected' if mongo_ready else '🔴 Not configured'}", f"📥 Join requests: <b>{(stats or {}).get('requests', 0)}</b>", f"✅ Approved: <b>{(stats or {}).get('approved', 0)}</b>", f"❌ Failed approvals: <b>{(stats or {}).get('failed', 0)}</b>", f"✉️ /start uses: <b>{(stats or {}).get('starts', 0)}</b>", f"⏱ Uptime: <b>{hours}h {mins}m</b>"]
-        send_text(chat_id, "\\n".join(lines), parse_mode="HTML")
+        send_text(chat_id, "\n".join(lines), parse_mode="HTML")
         return
     if command == "/joinmessage":
         with joinmessage_lock:
             joinmessage_pending.add(user_id)
-        send_text(chat_id, "✦ Set Join Message\\n\\nSend the message/media to deliver after approval. Formatting, URLs and inline buttons are supported.\\n\\nVariables (text/caption):\\n• {mention} — clickable user mention\\n• {chat} — destination chat name\\n• {bot_mention} — bot name with its Telegram link\\n\\n/empty disables it. /cancel cancels.")
+        send_text(chat_id, "✦ Set Join Message\n\nSend a text or media message to deliver after approval. Formatting, URLs and inline buttons will be preserved.\n\nVariables (text/caption):\n• {mention} — clickable user mention\n• {chat} — destination chat name\n• {bot_mention} — bot name with its Telegram link\n\n/empty disables it. /cancel cancels.")
         return
     if command == "/cancel":
         with joinmessage_lock:
