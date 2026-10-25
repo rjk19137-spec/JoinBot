@@ -301,6 +301,22 @@ def _replace_vars(template, user, chat=None):
     return text
 
 
+def _replace_vars_html(template, user, chat=None):
+    """Render the three placeholders as HTML links/text while keeping HTML styling."""
+    import html
+    chat = chat or {}
+    first = str(user.get("first_name") or "").strip()
+    last = str(user.get("last_name") or "").strip()
+    user_name = " ".join(part for part in (first, last) if part).strip() or "there"
+    user_id = int(user.get("id") or 0)
+    mention = f'<a href="tg://user?id={user_id}">{html.escape(user_name)}</a>' if user_id else html.escape(user_name)
+    chat_name = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "this chat")
+    return (str(template or "")
+            .replace("{mention}", mention)
+            .replace("{chat}", html.escape(chat_name))
+            .replace("{bot_mention}", _bot_mention()))
+
+
 def _stat_inc(field):
     if not mongo_ready:
         return
@@ -485,8 +501,8 @@ def _send_saved_start(chat_id, user):
     if doc and doc.get("content_type"):
         return _copy_saved_message(doc, chat_id, user)
 
-    text, entities = _replace_vars_with_entities(DEFAULT_START, [], user)
-    return send_text(chat_id, text, entities=entities, disable_web_page_preview=True)
+    text = _replace_vars_html(DEFAULT_START, user)
+    return send_text(chat_id, text, parse_mode="HTML", disable_web_page_preview=True)
 
 
 def send_text(chat_id, text, **kwargs):
