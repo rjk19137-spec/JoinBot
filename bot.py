@@ -20,7 +20,7 @@ log = logging.getLogger("joinbot")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 REPORTS_CHANNEL_ID = os.environ.get("REPORTS_CHANNEL_ID", "").strip()
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
-DEFAULT_START = "✦ <b>ＷＥＬＣＯＭＥ ＴＯ ＪＯＩＮＢＯＴ</b>\n\n👋 <i>Hello, {mention}!</i>\n\n⚡ <b>Approve join requests effortlessly with {bot_mention}.</b>\n\n<b>What can I do?</b>\nI automatically approve join requests. Simply make me an admin of your channel and grant me the required permissions.\n\n<i>✦ Simple • Fast • Automated</i>"
+DEFAULT_START = "✦ <b>𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐉𝐎𝐈𝐍𝐁𝐎𝐓</b> ✦\n\n👋 <i>Hello, {mention}!</i>\n\n⚡ <b>Approve join requests effortlessly with {bot_mention}.</b>\n\n<b>What can I do?</b>\nI automatically approve join requests. Simply make me an admin of your channel and grant me the required permissions.\n\n<i>✦ Simple • Fast • Automated</i>"
 ADMIN_IDS = set()
 for key in ("ADMIN_IDS", "ADMIN_IDS_2", "ADMIN_IDS_3", "ADMIN_ID"):
     for part in os.environ.get(key, "").replace(";", ",").split(","):
