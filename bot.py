@@ -553,7 +553,7 @@ def handle_admin_message(message):
     if command == "/setstart":
         with startmessage_lock:
             startmessage_pending.add(user_id)
-        send_text(chat_id, "✦ Set Start Message\n\nSend a text or media message for /start. Formatting, media and available inline buttons will be saved.\n\nVariables (tap to copy):\n• <code>{mention}</code> — clickable user mention\n• <code>{bot_mention}</code> — bot name with its Telegram link\n\nSend <code>/default</code> to restore the built-in default /start message.\nSend <code>/cancel</code> to cancel.", parse_mode="HTML")
+        send_text(chat_id, "✦ Set Start Message\n\nSend a text or media message for /start. Formatting, media and available inline buttons will be saved.\n\nVariables (tap to copy):\n• <code>{mention}</code> — clickable user mention\n• <code>{bot_mention}</code> — bot name with its Telegram link\n\nSend /default to restore the built-in default /start message.\nSend /cancel to cancel.", parse_mode="HTML")
         return
     if command == "/default":
         with startmessage_lock:
@@ -579,7 +579,7 @@ def handle_admin_message(message):
     if command == "/joinmessage":
         with joinmessage_lock:
             joinmessage_pending.add(user_id)
-        send_text(chat_id, "✦ Set Join Message\n\nSend a text or media message to deliver after approval. Formatting, media and available inline buttons will be saved.\n\nVariables (tap to copy):\n• <code>{mention}</code> — clickable user mention\n• <code>{chat}</code> — destination chat name\n• <code>{bot_mention}</code> — bot name with its Telegram link\n\nSend <code>/empty</code> to remove the saved join message.\nSend <code>/cancel</code> to cancel.", parse_mode="HTML")
+        send_text(chat_id, "✦ Set Join Message\n\nSend a text or media message to deliver after approval. Formatting, media and available inline buttons will be saved.\n\nVariables (tap to copy):\n• <code>{mention}</code> — clickable user mention\n• <code>{chat}</code> — destination chat name\n• <code>{bot_mention}</code> — bot name with its Telegram link\n\nSend /empty to remove the saved join message.\nSend <code>/cancel</code> to cancel.", parse_mode="HTML")
         return
     if command == "/cancel":
         with joinmessage_lock:
