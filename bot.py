@@ -156,20 +156,22 @@ def clear_join_message():
 
 
 def _bot_mention():
-    # getMe is a network round-trip; cache it so /start does not wait on Telegram every time.
+    # Prefer the bot's Render Variables so mention generation is immediate.
+    import html
+    name = str(os.environ.get("BOT_DISPLAY_NAME", "")).strip()
+    username = str(os.environ.get("BOT_USERNAME", "")).strip().lstrip("@")
+    if name and username:
+        return f'<a href="https://t.me/{html.escape(username)}">{html.escape(name)}</a>'
     now = time.monotonic()
     with _bot_mention_cache_lock:
         if _bot_mention_cache["value"] and now < _bot_mention_cache["expires_at"]:
             return _bot_mention_cache["value"]
+    # Fallback only if the Render Variables are not set; cache the result.
     result = tg("getMe", timeout=5)
     bot = (result.get("result") or {}) if result.get("ok") else {}
-    name = str(bot.get("first_name") or bot.get("username") or "JoinBot")
-    username = str(bot.get("username") or "")
-    if username:
-        import html
-        value = f'<a href="https://t.me/{html.escape(username)}">{html.escape(name)}</a>'
-    else:
-        value = name
+    name = str(bot.get("first_name") or bot.get("username") or name or "JoinBot")
+    username = str(bot.get("username") or username or "")
+    value = f'<a href="https://t.me/{html.escape(username)}">{html.escape(name)}</a>' if username else html.escape(name)
     if result.get("ok"):
         with _bot_mention_cache_lock:
             _bot_mention_cache["value"] = value
@@ -477,41 +479,14 @@ def _message_metadata(message):
 
 
 def _send_saved_start(chat_id, user):
+    # Keep the default path lightweight: one sendMessage request, no image upload
+    # and no synchronous getMe request on each /start.
     doc = _db_get("start_message")
     if doc and doc.get("content_type"):
         return _copy_saved_message(doc, chat_id, user)
 
-    # Built-in default: send the uploaded image bytes unchanged from assets/default_start.jpg.
-    # Detect the actual format because GitHub uploads may be renamed without conversion.
-    from pathlib import Path
-    image_path = Path(__file__).resolve().parent / "assets" / "default_start.jpg"
-    caption = _replace_vars(DEFAULT_START, user)
-    if image_path.is_file():
-        try:
-            with image_path.open("rb") as image_file:
-                signature = image_file.read(8)
-                image_file.seek(0)
-                if signature.startswith(b"\\x89PNG\\r\\n\\x1a\\n"):
-                    upload_name, mime_type = "default_start.png", "image/png"
-                elif signature.startswith(b"\\xff\\xd8\\xff"):
-                    upload_name, mime_type = "default_start.jpg", "image/jpeg"
-                elif signature.startswith((b"GIF87a", b"GIF89a")):
-                    upload_name, mime_type = "default_start.gif", "image/gif"
-                else:
-                    upload_name, mime_type = image_path.name, "application/octet-stream"
-                response = http.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-                    data={"chat_id": str(int(chat_id)), "caption": caption, "parse_mode": "HTML"},
-                    files={"photo": (upload_name, image_file, mime_type)},
-                    timeout=60,
-                )
-            result = response.json()
-            if result.get("ok"):
-                return result
-            log.error("Default /start image send failed; falling back to text: %s", result.get("description"))
-        except Exception:
-            log.exception("Default /start image send failed; falling back to text")
-    return send_text(chat_id, caption, parse_mode="HTML", disable_web_page_preview=True)
+    text, entities = _replace_vars_with_entities(DEFAULT_START, [], user)
+    return send_text(chat_id, text, entities=entities, disable_web_page_preview=True)
 
 
 def send_text(chat_id, text, **kwargs):
