@@ -2,8 +2,11 @@ import os
 import time
 import threading
 import logging
+import mimetypes
+import uuid
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from pymongo import ReturnDocument
 
 import requests
 from bson import ObjectId
@@ -38,6 +41,8 @@ startmessage_pending = set()
 joinmessage_lock = threading.Lock()
 startmessage_lock = threading.Lock()
 started_at = time.time()
+poller_owner = f"{os.environ.get('RENDER_INSTANCE_ID', 'local')}:{uuid.uuid4().hex}"
+MAX_MEDIA_BYTES = 10 * 1024 * 1024
 mongo_client = None
 mongo_db = None
 media_bucket = None
@@ -112,6 +117,18 @@ def get_join_message():
     return doc if doc and doc.get("enabled") else None
 
 
+def _message_metadata_precheck(message):
+    content_type = next((k for k in ("photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker") if message.get(k)), "text" if message.get("text") is not None else "other")
+    if content_type in ("text", "other"):
+        return True
+    item = message.get(content_type) or {}
+    if content_type == "photo":
+        photos = message.get("photo") or []
+        item = photos[-1] if photos else {}
+    size = item.get("file_size")
+    return size is None or int(size) <= MAX_MEDIA_BYTES
+
+
 def save_join_message_from_admin(message):
     values = _message_metadata(message)
     if not mongo_ready or not values:
@@ -179,15 +196,25 @@ def _download_and_store_media(file_id, content_type):
         if not file_info.get("ok"):
             log.error("Telegram getFile failed while saving message media: %s", file_info.get("description"))
             return None
-        file_path = (file_info.get("result") or {}).get("file_path")
+        file_result = file_info.get("result") or {}
+        file_path = file_result.get("file_path")
         if not file_path:
+            return None
+        reported_size = file_result.get("file_size")
+        if reported_size is not None and int(reported_size) > MAX_MEDIA_BYTES:
+            log.warning("Refusing %s media larger than 10 MiB (reported=%s bytes)", content_type, reported_size)
             return None
         response = http.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=60)
         response.raise_for_status()
+        media_bytes = response.content
+        if len(media_bytes) > MAX_MEDIA_BYTES:
+            log.warning("Refusing %s media larger than 10 MiB (downloaded=%s bytes)", content_type, len(media_bytes))
+            return None
         stored_id = media_bucket.upload_from_stream(
             f"joinbot-{content_type}-{os.path.basename(file_path)}",
-            response.content,
-            metadata={"content_type": content_type, "telegram_file_id": file_id},
+            media_bytes,
+            metadata={"content_type": content_type, "telegram_file_id": file_id,
+                      "file_size": len(media_bytes), "original_filename": os.path.basename(file_path)},
         )
         return str(stored_id)
     except Exception:
@@ -201,9 +228,14 @@ def _send_stored_media(method, payload, media_id):
         return {"ok": False, "description": "MongoDB media storage unavailable"}
     try:
         stream = media_bucket.open_download_stream(ObjectId(media_id))
-        file_bytes = stream.read()
-        filename = getattr(stream, "filename", None) or "upload.bin"
-        mime = "application/octet-stream"
+        try:
+            file_bytes = stream.read()
+            filename = getattr(stream, "filename", None) or "upload.bin"
+        finally:
+            stream.close()
+        if len(file_bytes) > MAX_MEDIA_BYTES:
+            return {"ok": False, "description": "Saved media exceeds the 10 MiB limit"}
+        mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
         media_key = {"sendPhoto":"photo", "sendVideo":"video", "sendDocument":"document",
                      "sendAnimation":"animation", "sendAudio":"audio", "sendVoice":"voice", "sendSticker":"sticker"}.get(method)
         if media_key:
@@ -225,7 +257,10 @@ def _send_stored_media(method, payload, media_id):
                 import json
                 data[key] = json.dumps(value, ensure_ascii=False)
         response = http.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=data, files=files, timeout=90)
-        return response.json()
+        result = response.json()
+        if not result.get("ok"):
+            log.error("Telegram %s failed for stored media: %s", method, result.get("description"))
+        return result
     except Exception as exc:
         log.exception("Could not send MongoDB-stored media")
         return {"ok": False, "description": str(exc)}
@@ -397,6 +432,9 @@ def handle_admin_message(message):
             send_text(chat_id, "Please send a text or supported media message. Inline buttons and Telegram formatting will be saved.")
             return
         metadata = _message_metadata(message)
+        if message.get("caption") is not None and not metadata:
+            send_text(chat_id, "❌ Media save failed. Ensure the file is 10 MiB or smaller, then try again.")
+            return
         if metadata and _replace_settings_document("start_message", metadata):
             with startmessage_lock:
                 startmessage_pending.discard(user_id)
@@ -410,6 +448,9 @@ def handle_admin_message(message):
         return
     if not mongo_ready:
         send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI in this JoinBot Render service.")
+        return
+    if not _message_metadata_precheck(message):
+        send_text(chat_id, "❌ Media save failed. Ensure the file is 10 MiB or smaller, then try again.")
         return
     if save_join_message_from_admin(message):
         with joinmessage_lock:
@@ -517,24 +558,69 @@ def process_update(update):
         handle_admin_message(update["message"])
 
 
+def _acquire_poller_lease():
+    if not mongo_ready:
+        log.error("MongoDB is required for safe single-poller coordination; polling will not start")
+        return False
+    now = datetime.utcnow()
+    try:
+        lease = mongo_db.settings.find_one_and_update(
+            {"_id": "poller_lease", "$or": [{"expires_at": {"$lte": now}}, {"owner": poller_owner}]},
+            {"$set": {"owner": poller_owner, "expires_at": datetime.utcnow().replace(microsecond=0) + __import__("datetime").timedelta(seconds=75)}},
+            upsert=True,
+            return_document=ReturnDocument.AFTER,
+        )
+        return bool(lease and lease.get("owner") == poller_owner)
+    except Exception as exc:
+        # Duplicate-key means another instance currently owns the lease.
+        log.info("Poller lease unavailable: %s", exc)
+        return False
+
+
+def _renew_poller_lease():
+    if not mongo_ready:
+        return False
+    try:
+        from datetime import timedelta
+        result = mongo_db.settings.update_one(
+            {"_id": "poller_lease", "owner": poller_owner},
+            {"$set": {"expires_at": datetime.utcnow() + timedelta(seconds=75)}},
+        )
+        return result.modified_count == 1 or result.matched_count == 1
+    except Exception:
+        log.exception("Could not renew poller lease")
+        return False
+
+
 def poll_loop():
     global offset
-    log.info("JoinBot polling loop started")
-    # This service now owns updates for the bot token; remove the old Post webhook
-    # without dropping pending updates before switching to long polling.
+    log.info("JoinBot polling loop waiting for exclusive MongoDB lease")
+    while not _acquire_poller_lease():
+        time.sleep(5)
+    log.info("JoinBot acquired exclusive polling lease")
     webhook = tg("deleteWebhook", {"drop_pending_updates": False})
     if not webhook.get("ok"):
         log.warning("Could not clear existing webhook before polling: %s", webhook)
+    last_renewal = 0.0
     while True:
         try:
+            if time.monotonic() - last_renewal >= 15:
+                if not _renew_poller_lease():
+                    log.error("Lost polling lease; stopping this poller")
+                    return
+                last_renewal = time.monotonic()
             result = tg("getUpdates", {
                 "offset": offset,
                 "timeout": 25,
                 "allowed_updates": ["message", "chat_join_request"],
             }, timeout=35)
             if not result.get("ok"):
-                log.error("getUpdates failed: %s", result.get("description"))
-                time.sleep(3)
+                desc = str(result.get("description") or "")
+                log.error("getUpdates failed: %s", desc)
+                if "Conflict" in desc:
+                    time.sleep(8)
+                else:
+                    time.sleep(3)
                 continue
             for update in result.get("result") or []:
                 offset = max(offset, int(update.get("update_id") or 0) + 1)
@@ -552,7 +638,7 @@ def poll_loop():
 def health():
     saved = get_join_message()
     return jsonify({
-        "ok": bool(BOT_TOKEN and REPORTS_CHANNEL_ID),
+        "ok": bool(BOT_TOKEN and REPORTS_CHANNEL_ID and mongo_ready),
         "system": "JoinBot",
         "public_mode": True,
         "auto_approval": True,
@@ -560,6 +646,7 @@ def health():
         "reports_channel_configured": bool(REPORTS_CHANNEL_ID),
         "database_required": True,
         "database_connected": mongo_ready,
+        "polling_lock": "mongodb lease",
         "storage": "mongodb",
     })
 
