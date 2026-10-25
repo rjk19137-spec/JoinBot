@@ -480,7 +480,29 @@ def _send_saved_start(chat_id, user):
     doc = _db_get("start_message")
     if doc and doc.get("content_type"):
         return _copy_saved_message(doc, chat_id, user)
-    return send_text(chat_id, _replace_vars(DEFAULT_START, user), parse_mode="HTML", disable_web_page_preview=True)
+
+    # Built-in default: use the original image from assets/default_start.jpg when present.
+    # Until the image is uploaded to the repo, keep /start working with the text fallback.
+    import os
+    from pathlib import Path
+    image_path = Path(__file__).resolve().parent / "assets" / "default_start.jpg"
+    caption = _replace_vars(DEFAULT_START, user)
+    if image_path.is_file():
+        try:
+            with image_path.open("rb") as image_file:
+                response = http.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+                    data={"chat_id": str(int(chat_id)), "caption": caption, "parse_mode": "HTML"},
+                    files={"photo": ("default_start.jpg", image_file, "image/jpeg")},
+                    timeout=60,
+                )
+            result = response.json()
+            if result.get("ok"):
+                return result
+            log.error("Default /start image send failed; falling back to text: %s", result.get("description"))
+        except Exception:
+            log.exception("Default /start image send failed; falling back to text")
+    return send_text(chat_id, caption, parse_mode="HTML", disable_web_page_preview=True)
 
 
 def send_text(chat_id, text, **kwargs):
