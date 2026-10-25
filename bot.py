@@ -495,13 +495,33 @@ def _message_metadata(message):
 
 
 def _send_saved_start(chat_id, user):
-    # Keep the default path lightweight: one sendMessage request, no image upload
-    # and no synchronous getMe request on each /start.
+    # A custom /start message replaces the built-in default completely.
+    # Only the built-in default includes the bundled welcome image.
     doc = _db_get("start_message")
     if doc and doc.get("content_type"):
         return _copy_saved_message(doc, chat_id, user)
 
     text = _replace_vars_html(DEFAULT_START, user)
+    image_path = os.path.join(os.path.dirname(__file__), "assets", "default_start.jpg")
+    if os.path.isfile(image_path):
+        try:
+            with open(image_path, "rb") as photo:
+                response = http.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+                    data={
+                        "chat_id": str(int(chat_id)),
+                        "caption": text,
+                        "parse_mode": "HTML",
+                    },
+                    files={"photo": ("default_start.jpg", photo, "image/jpeg")},
+                    timeout=25,
+                )
+            result = response.json()
+            if result.get("ok"):
+                return result
+            log.error("Default /start photo send failed: %s", result.get("description"))
+        except Exception:
+            log.exception("Default /start photo send failed; falling back to text")
     return send_text(chat_id, text, parse_mode="HTML", disable_web_page_preview=True)
 
 
