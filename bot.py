@@ -202,10 +202,10 @@ def _send_stored_media(method, payload, media_id):
     try:
         stream = media_bucket.open_download_stream(ObjectId(media_id))
         file_bytes = stream.read()
-        filename = "upload.bin"
+        filename = getattr(stream, "filename", None) or "upload.bin"
         mime = "application/octet-stream"
         media_key = {"sendPhoto":"photo", "sendVideo":"video", "sendDocument":"document",
-                     "sendAnimation":"animation", "sendAudio":"audio", "sendVoice":"voice"}.get(method)
+                     "sendAnimation":"animation", "sendAudio":"audio", "sendVoice":"voice", "sendSticker":"sticker"}.get(method)
         if media_key:
             payload[media_key] = "attach://mediafile"
         data = {}
@@ -258,7 +258,7 @@ def _copy_saved_message(doc, destination_chat_id, user, chat=None):
         # Telegram Bot API video-note upload uses a file field named video_note.
         return _send_stored_media("sendVideoNote", {"chat_id": int(destination_chat_id), "video_note": "attach://mediafile"}, media_id)
     if content_type == "sticker":
-        return {"ok": False, "description": "Sticker re-upload is not supported by this saved-media sender"}
+        return _send_stored_media("sendSticker", {"chat_id": int(destination_chat_id), "sticker": "attach://mediafile", **({"reply_markup": markup} if markup else {})}, media_id)
     media_key = {"photo":"photo", "video":"video", "document":"document", "animation":"animation", "audio":"audio", "voice":"voice"}.get(content_type)
     method = {"photo":"sendPhoto", "video":"sendVideo", "document":"sendDocument", "animation":"sendAnimation", "audio":"sendAudio", "voice":"sendVoice"}.get(content_type)
     if not media_key or not method:
