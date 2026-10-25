@@ -91,6 +91,18 @@ def _db_set(key, values):
         return False
 
 
+def _replace_settings_document(key, values):
+    """Replace the complete saved config so no stale fields survive a new setup."""
+    if not mongo_ready or not values:
+        return False
+    try:
+        mongo_db.settings.replace_one({"_id": key}, {"_id": key, **values}, upsert=True)
+        return True
+    except Exception:
+        log.exception("MongoDB replacement failed for %s", key)
+        return False
+
+
 def get_join_message():
     doc = _db_get("join_message")
     return doc.get("source") if doc and doc.get("enabled") else None
@@ -101,11 +113,23 @@ def save_join_message_from_admin(message):
     if not mongo_ready or not values:
         return False
     values["enabled"] = True
-    return _db_set("join_message", values)
+    try:
+        mongo_db.settings.replace_one({"_id": "join_message"}, {"_id": "join_message", **values}, upsert=True)
+        return True
+    except Exception:
+        log.exception("MongoDB join-message replacement failed")
+        return False
 
 
 def clear_join_message():
-    return _db_set("join_message", {"enabled": False, "source": None, "cleared_at": datetime.utcnow()} if mongo_ready else {})
+    if not mongo_ready:
+        return False
+    try:
+        result = mongo_db.settings.delete_one({"_id": "join_message"})
+        return True
+    except Exception:
+        log.exception("MongoDB join-message delete failed")
+        return False
 
 
 def _bot_mention():
@@ -265,7 +289,8 @@ def handle_admin_message(message):
         if not any(message.get(k) is not None for k in ("text", "photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker")):
             send_text(chat_id, "Please send a text or supported media message. Inline buttons and Telegram formatting will be saved.")
             return
-        if _db_set("start_message", _message_metadata(message) or {}):
+        metadata = _message_metadata(message)
+        if metadata and _replace_settings_document("start_message", metadata):
             with startmessage_lock:
                 startmessage_pending.discard(user_id)
             send_text(chat_id, "✅ Custom /start message saved.")
