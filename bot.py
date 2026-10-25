@@ -294,10 +294,10 @@ def _copy_saved_message(doc, destination_chat_id, user, chat=None):
         return _send_stored_media("sendVideoNote", {"chat_id": int(destination_chat_id), "video_note": "attach://mediafile"}, media_id)
     if content_type == "sticker":
         return _send_stored_media("sendSticker", {"chat_id": int(destination_chat_id), "sticker": "attach://mediafile", **({"reply_markup": markup} if markup else {})}, media_id)
-    # Re-upload saved photos as documents so Telegram does not recompress them.
-    # The original downloaded bytes are preserved exactly; Telegram's sendPhoto may recompress.
-    media_key = {"photo":"document", "video":"video", "document":"document", "animation":"animation", "audio":"audio", "voice":"voice"}.get(content_type)
-    method = {"photo":"sendDocument", "video":"sendVideo", "document":"sendDocument", "animation":"sendAnimation", "audio":"sendAudio", "voice":"sendVoice"}.get(content_type)
+    # Re-send photos as photos to preserve Telegram's normal media preview/caption layout.
+    # Telegram may recompress sendPhoto uploads; sending as a document preserves bytes but changes layout.
+    media_key = {"photo":"photo", "video":"video", "document":"document", "animation":"animation", "audio":"audio", "voice":"voice"}.get(content_type)
+    method = {"photo":"sendPhoto", "video":"sendVideo", "document":"sendDocument", "animation":"sendAnimation", "audio":"sendAudio", "voice":"sendVoice"}.get(content_type)
     if not media_key or not method:
         return {"ok": False, "description": f"Unsupported saved media type: {content_type}"}
     payload[media_key] = "attach://mediafile"
