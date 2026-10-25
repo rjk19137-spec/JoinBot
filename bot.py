@@ -97,21 +97,10 @@ def get_join_message():
 
 
 def save_join_message_from_admin(message):
-    chat_id = int((message.get("chat") or {}).get("id") or 0)
-    message_id = int(message.get("message_id") or 0)
-    if not mongo_ready or not chat_id or not message_id:
+    values = _message_metadata(message)
+    if not mongo_ready or not values:
         return False
-    values = {
-        "source": {"chat_id": chat_id, "message_id": message_id},
-        "enabled": True,
-        "saved_at": datetime.utcnow(),
-        "text": message.get("text"),
-        "entities": message.get("entities"),
-        "caption": message.get("caption"),
-        "caption_entities": message.get("caption_entities"),
-        "reply_markup": message.get("reply_markup"),
-        "content_type": next((k for k in ("text", "photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker") if message.get(k)), "other"),
-    }
+    values["enabled"] = True
     return _db_set("join_message", values)
 
 
@@ -153,10 +142,60 @@ def _stat_inc(field):
         log.exception("Could not update stats")
 
 
+def _copy_saved_message(doc, destination_chat_id, user, chat=None):
+    """Copy the original Telegram message and restore saved inline keyboard."""
+    source = doc.get("source") or {}
+    source_chat_id = int(source.get("chat_id") or 0)
+    source_message_id = int(source.get("message_id") or 0)
+    if not source_chat_id or not source_message_id:
+        return {"ok": False, "description": "No saved source message"}
+    copied = tg("copyMessage", {"chat_id": int(destination_chat_id), "from_chat_id": source_chat_id, "message_id": source_message_id})
+    if not copied.get("ok"):
+        log.warning("copyMessage failed: %s", copied.get("description"))
+        return copied
+    new_id = int((copied.get("result") or {}).get("message_id") or 0)
+    if not new_id:
+        return copied
+    markup = doc.get("reply_markup")
+    if markup:
+        edited_markup = tg("editMessageReplyMarkup", {"chat_id": int(destination_chat_id), "message_id": new_id, "reply_markup": markup})
+        if not edited_markup.get("ok"):
+            log.warning("Could not restore inline keyboard: %s", edited_markup.get("description"))
+    text = doc.get("text")
+    caption = doc.get("caption")
+    if text and any(token in text for token in ("{mention}", "{chat}", "{bot_mention}")):
+        edited = tg("editMessageText", {"chat_id": int(destination_chat_id), "message_id": new_id, "text": _replace_vars(text, user, chat), "parse_mode": "HTML", "disable_web_page_preview": True, **({"reply_markup": markup} if markup else {})})
+        if not edited.get("ok"):
+            log.warning("Could not personalize copied text: %s", edited.get("description"))
+    elif caption and any(token in caption for token in ("{mention}", "{chat}", "{bot_mention}")):
+        edited = tg("editMessageCaption", {"chat_id": int(destination_chat_id), "message_id": new_id, "caption": _replace_vars(caption, user, chat), "parse_mode": "HTML", **({"reply_markup": markup} if markup else {})})
+        if not edited.get("ok"):
+            log.warning("Could not personalize copied caption: %s", edited.get("description"))
+    return copied
+
+
+def _message_metadata(message):
+    chat_id = int((message.get("chat") or {}).get("id") or 0)
+    message_id = int(message.get("message_id") or 0)
+    if not chat_id or not message_id:
+        return None
+    return {
+        "source": {"chat_id": chat_id, "message_id": message_id},
+        "saved_at": datetime.utcnow(),
+        "text": message.get("text"),
+        "entities": message.get("entities"),
+        "caption": message.get("caption"),
+        "caption_entities": message.get("caption_entities"),
+        "reply_markup": message.get("reply_markup"),
+        "content_type": next((k for k in ("text", "photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker") if message.get(k)), "other"),
+    }
+
+
 def _send_saved_start(chat_id, user):
     doc = _db_get("start_message")
-    template = doc.get("text") if doc and doc.get("text") else DEFAULT_START
-    return send_text(chat_id, _replace_vars(template, user), parse_mode="HTML", disable_web_page_preview=True)
+    if doc and doc.get("source"):
+        return _copy_saved_message(doc, chat_id, user)
+    return send_text(chat_id, _replace_vars(DEFAULT_START, user), parse_mode="HTML", disable_web_page_preview=True)
 
 
 def send_text(chat_id, text, **kwargs):
@@ -223,11 +262,10 @@ def handle_admin_message(message):
         if not mongo_ready:
             send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI in this JoinBot Render service.")
             return
-        template = str(message.get("text") or "")
-        if not template:
-            send_text(chat_id, "Please send a text message. You may use Telegram HTML tags for formatting.")
+        if not any(message.get(k) is not None for k in ("text", "photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker")):
+            send_text(chat_id, "Please send a text or supported media message. Inline buttons and Telegram formatting will be saved.")
             return
-        if _db_set("start_message", {"text": template, "saved_at": datetime.utcnow()}):
+        if _db_set("start_message", _message_metadata(message) or {}):
             with startmessage_lock:
                 startmessage_pending.discard(user_id)
             send_text(chat_id, "✅ Custom /start message saved.")
@@ -283,26 +321,7 @@ def _send_personalized_join_message(saved, user, chat, user_chat_id):
     if not saved or not user_chat_id:
         return
     stored = _db_get("join_message") or {}
-    source_chat_id = int(saved.get("chat_id") or 0)
-    source_message_id = int(saved.get("message_id") or 0)
-    template = stored.get("text")
-    caption = stored.get("caption")
-    # Preserve the original Telegram message (entities/media/keyboard) when no
-    # variable substitution is needed. For text templates, render HTML variables.
-    if template is not None and any(token in template for token in ("{mention}", "{chat}", "{bot_mention}")):
-        sent = send_text(user_chat_id, _replace_vars(template, user, chat), parse_mode="HTML", disable_web_page_preview=True)
-        if not sent.get("ok"):
-            log.warning("Personalized join text failed: %s", sent.get("description"))
-        return
-    copied = tg("copyMessage", {"chat_id": user_chat_id, "from_chat_id": source_chat_id, "message_id": source_message_id})
-    if not copied.get("ok"):
-        log.warning("Join message copy failed: %s", copied)
-        return
-    if caption is not None and any(token in caption for token in ("{mention}", "{chat}", "{bot_mention}")):
-        new_id = int((copied.get("result") or {}).get("message_id") or 0)
-        edited = tg("editMessageCaption", {"chat_id": user_chat_id, "message_id": new_id, "caption": _replace_vars(caption, user, chat), "parse_mode": "HTML", "reply_markup": stored.get("reply_markup")})
-        if not edited.get("ok"):
-            log.warning("Personalized join caption failed: %s", edited.get("description"))
+    return _copy_saved_message(stored, user_chat_id, user, chat)
 
 
 def handle_join_request(update):
@@ -317,7 +336,6 @@ def handle_join_request(update):
     # Every incoming join request is handled automatically; no /on or /off.
     approved = tg("approveChatJoinRequest", {"chat_id": chat_id, "user_id": user_id})
     if not approved.get("ok"):
-        _stat_inc("failed")
         desc = str(approved.get("description") or "").lower()
         if "already" in desc and ("approve" in desc or "request" in desc):
             log.info("Request already processed for chat=%s user=%s", chat_id, user_id)
@@ -326,7 +344,6 @@ def handle_join_request(update):
         log.error("Could not approve request chat=%s user=%s: %s", chat_id, user_id, approved)
         return
 
-    _stat_inc("approved")
     _stat_inc("approved")
     saved = get_join_message()
     # Telegram's user_chat_id from a join request can be used to contact the user
