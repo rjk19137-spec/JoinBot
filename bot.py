@@ -7,15 +7,12 @@ from zoneinfo import ZoneInfo
 
 import requests
 from flask import Flask, jsonify, request
-from pymongo import MongoClient
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("joinbot")
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 REPORTS_CHANNEL_ID = os.environ.get("REPORTS_CHANNEL_ID", "").strip()
-MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
-MONGODB_DATABASE = os.environ.get("MONGODB_DATABASE", "joinbot").strip() or "joinbot"
 ADMIN_IDS = set()
 for key in ("ADMIN_IDS", "ADMIN_IDS_2", "ADMIN_IDS_3", "ADMIN_ID"):
     for part in os.environ.get(key, "").replace(";", ",").split(","):
@@ -28,9 +25,6 @@ for key in ("ADMIN_IDS", "ADMIN_IDS_2", "ADMIN_IDS_3", "ADMIN_ID"):
 app = Flask(__name__)
 http = requests.Session()
 http.headers.update({"Connection": "keep-alive"})
-mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=5000) if MONGODB_URI else None
-db = mongo_client[MONGODB_DATABASE] if mongo_client is not None else None
-settings = db["settings"] if db is not None else None
 offset = 0
 poller_started = False
 poller_lock = threading.Lock()
@@ -53,32 +47,73 @@ def tg(method, payload=None, timeout=35):
         return {"ok": False, "description": str(exc)}
 
 
-def get_join_message():
-    if settings is None:
+def _pinned_message():
+    if not REPORTS_CHANNEL_ID:
         return None
-    try:
-        row = settings.find_one({"_id": "global_join_message"})
-        value = (row or {}).get("value")
-        if isinstance(value, dict) and value.get("chat_id") and value.get("message_id"):
-            return value
-    except Exception:
-        log.exception("Could not read global join message")
-    return None
+    result = tg("getChat", {"chat_id": REPORTS_CHANNEL_ID})
+    if not result.get("ok"):
+        log.error("Could not inspect Reports Channel pinned message: %s", result)
+        return None
+    pinned = (result.get("result") or {}).get("pinned_message")
+    return pinned if isinstance(pinned, dict) else None
 
 
-def save_join_message(value):
-    if settings is None:
+def _remove_saved_join_message(message_id):
+    if not REPORTS_CHANNEL_ID or not message_id:
+        return
+    tg("unpinChatMessage", {"chat_id": REPORTS_CHANNEL_ID, "message_id": int(message_id)})
+    deleted = tg("deleteMessage", {"chat_id": REPORTS_CHANNEL_ID, "message_id": int(message_id)})
+    if not deleted.get("ok"):
+        log.warning("Could not delete previous saved join message %s: %s", message_id, deleted)
+
+
+def get_join_message():
+    # The single pinned post in the Reports Channel is the persistent store.
+    pinned = _pinned_message()
+    if not pinned:
+        return None
+    message_id = int(pinned.get("message_id") or 0)
+    if not message_id:
+        return None
+    return {"chat_id": int(REPORTS_CHANNEL_ID), "message_id": message_id}
+
+
+def save_join_message_from_admin(message):
+    if not REPORTS_CHANNEL_ID:
         return False
-    try:
-        settings.update_one(
-            {"_id": "global_join_message"},
-            {"$set": {"value": value, "updated_at": int(time.time())}},
-            upsert=True,
-        )
+    old = _pinned_message()
+    old_id = int(old.get("message_id") or 0) if old else 0
+    copied = tg("copyMessage", {
+        "chat_id": REPORTS_CHANNEL_ID,
+        "from_chat_id": int((message.get("chat") or {}).get("id") or 0),
+        "message_id": int(message.get("message_id") or 0),
+    })
+    if not copied.get("ok"):
+        log.error("Could not copy global join message into Reports Channel: %s", copied)
+        return False
+    new_id = int((copied.get("result") or {}).get("message_id") or 0)
+    if not new_id:
+        return False
+    pinned = tg("pinChatMessage", {
+        "chat_id": REPORTS_CHANNEL_ID,
+        "message_id": new_id,
+        "disable_notification": True,
+    })
+    if not pinned.get("ok"):
+        log.error("Could not pin global join message in Reports Channel: %s", pinned)
+        tg("deleteMessage", {"chat_id": REPORTS_CHANNEL_ID, "message_id": new_id})
+        return False
+    if old_id and old_id != new_id:
+        _remove_saved_join_message(old_id)
+    return True
+
+
+def clear_join_message():
+    old = _pinned_message()
+    if not old:
         return True
-    except Exception:
-        log.exception("Could not save global join message")
-        return False
+    _remove_saved_join_message(int(old.get("message_id") or 0))
+    return True
 
 
 def send_text(chat_id, text, **kwargs):
@@ -119,23 +154,22 @@ def handle_admin_message(message):
     if command == "/empty":
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
-        if save_join_message(None):
-            send_text(chat_id, "The global join message has been disabled.")
+        if clear_join_message():
+            send_text(chat_id, "The global join message has been disabled. No extra message will be sent after future approvals.")
         else:
-            send_text(chat_id, "Could not disable the join message. Check that MongoDB is configured and reachable.")
+            send_text(chat_id, "Could not disable the join message. Check that the bot can manage messages in the Reports Channel.")
         return
     with joinmessage_lock:
         pending = user_id in joinmessage_pending
     if not pending:
         return
-    # Save the exact source message reference so copyMessage preserves its media,
-    # caption/text formatting, and supported inline keyboard.
-    if save_join_message({"chat_id": chat_id, "message_id": int(message.get("message_id") or 0), "updated_by": user_id}):
+    # The Reports Channel is the persistent store: keep only the latest saved post pinned.
+    if save_join_message_from_admin(message):
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
-        send_text(chat_id, "Global join message saved. It will be copied to users after their join requests are approved.")
+        send_text(chat_id, "Global join message saved in the Reports Channel. It will be copied to users after their join requests are approved.")
     else:
-        send_text(chat_id, "Could not save the join message. Check that MongoDB is configured and reachable.")
+        send_text(chat_id, "Could not save the join message. Make sure the bot is an administrator in the Reports Channel with permission to post, pin, unpin, and delete messages.")
 
 
 def _report_text(user, chat):
@@ -174,9 +208,12 @@ def handle_join_request(update):
         return
 
     saved = get_join_message()
-    if saved:
+    # Telegram's user_chat_id from a join request can be used to contact the user
+    # for up to five minutes, even if they have not started the bot.
+    user_chat_id = int(join.get("user_chat_id") or 0)
+    if saved and user_chat_id:
         copied = tg("copyMessage", {
-            "chat_id": user_id,
+            "chat_id": user_chat_id,
             "from_chat_id": int(saved["chat_id"]),
             "message_id": int(saved["message_id"]),
         })
@@ -192,19 +229,21 @@ def handle_join_request(update):
     else:
         log.error("REPORTS_CHANNEL_ID is not configured")
 
-    # Chat A reports only go to Chat A admins; no cross-chat admin leakage.
-    admins = tg("getChatAdministrators", {"chat_id": chat_id})
-    if not admins.get("ok"):
-        log.error("Could not list admins for chat=%s: %s", chat_id, admins)
+    # Send the report only to the originating chat's owner (creator), never its admins.
+    owner_result = tg("getChatAdministrators", {"chat_id": chat_id})
+    if not owner_result.get("ok"):
+        log.error("Could not look up owner for chat=%s: %s", chat_id, owner_result)
         return
-    for member in admins.get("result") or []:
-        admin = member.get("user") or {}
-        admin_id = int(admin.get("id") or 0)
-        if admin_id <= 0 or admin.get("is_bot"):
+    for member in owner_result.get("result") or []:
+        if member.get("status") != "creator":
             continue
-        delivered = send_text(admin_id, report, parse_mode="HTML")
-        if not delivered.get("ok"):
-            log.info("Could not DM originating chat admin %s (chat %s): %s", admin_id, chat_id, delivered.get("description"))
+        owner = member.get("user") or {}
+        owner_id = int(owner.get("id") or 0)
+        if owner_id > 0 and not owner.get("is_bot"):
+            delivered = send_text(owner_id, report, parse_mode="HTML")
+            if not delivered.get("ok"):
+                log.info("Could not DM originating chat owner %s (chat %s): %s", owner_id, chat_id, delivered.get("description"))
+        break
 
 
 def process_update(update):
@@ -247,22 +286,16 @@ def poll_loop():
 @app.get("/")
 @app.get("/health")
 def health():
-    mongo_ok = False
-    if mongo_client is not None:
-        try:
-            mongo_client.admin.command("ping")
-            mongo_ok = True
-        except Exception:
-            pass
+    saved = get_join_message()
     return jsonify({
-        "ok": bool(BOT_TOKEN and REPORTS_CHANNEL_ID and mongo_ok),
+        "ok": bool(BOT_TOKEN and REPORTS_CHANNEL_ID),
         "system": "JoinBot",
         "public_mode": True,
         "auto_approval": True,
-        "joinmessage_configured": bool(get_join_message()),
+        "joinmessage_configured": bool(saved),
         "reports_channel_configured": bool(REPORTS_CHANNEL_ID),
-        "database_configured": bool(MONGODB_URI),
-        "database_connected": mongo_ok,
+        "database_required": False,
+        "storage": "reports_channel_pinned_message",
     })
 
 
