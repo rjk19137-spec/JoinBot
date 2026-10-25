@@ -493,10 +493,19 @@ def _personalize_join_template(template, user, chat):
 
 
 def _send_personalized_join_message(saved, user, chat, user_chat_id):
+    """Send the exact saved join-message document through the same formatter as /start."""
     if not saved or not user_chat_id:
         return
-    stored = _db_get("join_message") or {}
-    return _copy_saved_message(stored, user_chat_id, user, chat)
+    # Use the already-loaded saved document so caption, entities, media and inline
+    # keyboard all come from the same configuration snapshot.
+    result = _copy_saved_message(saved, user_chat_id, user, chat)
+    if not result or not result.get("ok"):
+        log.error(
+            "Could not deliver saved join message to user_chat_id=%s: %s",
+            user_chat_id,
+            (result or {}).get("description", "no response"),
+        )
+    return result
 
 
 def handle_join_request(update):
