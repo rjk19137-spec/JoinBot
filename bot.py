@@ -302,7 +302,10 @@ def _message_metadata(message):
         if not stored_media_id:
             return None
         metadata["mongo_media_id"] = stored_media_id
-        metadata["media_file_unique_id"] = item.get("file_unique_id")
+        if content_type == "photo":
+            metadata["media_file_unique_id"] = (photos[-1].get("file_unique_id") if photos else None)
+        else:
+            metadata["media_file_unique_id"] = item.get("file_unique_id")
     return metadata
 
 
@@ -341,7 +344,20 @@ def handle_admin_message(message):
     if command == "/setstart":
         with startmessage_lock:
             startmessage_pending.add(user_id)
-        send_text(chat_id, "✦ Set Start Message\n\nSend a text or media message for /start. Telegram formatting and inline buttons will be preserved.\n\nAvailable variables:\n• {mention} — clickable user mention\n• {bot_mention} — bot name with its Telegram link\n\nSend /cancel to cancel.")
+        send_text(chat_id, "✦ Set Start Message\n\nSend a text or media message for /start. Formatting, media and available inline buttons will be saved.\n\nVariables (tap to copy):\n• <code>{mention}</code> — clickable user mention\n• <code>{bot_mention}</code> — bot name with its Telegram link\n\nSend <code>/default</code> to restore the built-in default /start message.\nSend <code>/cancel</code> to cancel.", parse_mode="HTML")
+        return
+    if command == "/default":
+        with startmessage_lock:
+            startmessage_pending.discard(user_id)
+        if not mongo_ready:
+            send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI first.")
+            return
+        try:
+            mongo_db.settings.delete_one({"_id": "start_message"})
+            send_text(chat_id, "✅ Built-in default /start message is now active.")
+        except Exception:
+            log.exception("Could not restore default /start message")
+            send_text(chat_id, "❌ Could not restore the default. Please check MongoDB.")
         return
     if command == "/stats":
         stats = mongo_db.stats.find_one({"_id": "global"}) if mongo_ready else {}
@@ -354,7 +370,7 @@ def handle_admin_message(message):
     if command == "/joinmessage":
         with joinmessage_lock:
             joinmessage_pending.add(user_id)
-        send_text(chat_id, "✦ Set Join Message\n\nSend a text or media message to deliver after approval. Formatting, URLs and inline buttons will be preserved.\n\nVariables (text/caption):\n• {mention} — clickable user mention\n• {chat} — destination chat name\n• {bot_mention} — bot name with its Telegram link\n\n/empty disables it. /cancel cancels.")
+        send_text(chat_id, "✦ Set Join Message\n\nSend a text or media message to deliver after approval. Formatting, media and available inline buttons will be saved.\n\nVariables (tap to copy):\n• <code>{mention}</code> — clickable user mention\n• <code>{chat}</code> — destination chat name\n• <code>{bot_mention}</code> — bot name with its Telegram link\n\nSend <code>/empty</code> to remove the saved join message.\nSend <code>/cancel</code> to cancel.", parse_mode="HTML")
         return
     if command == "/cancel":
         with joinmessage_lock:
