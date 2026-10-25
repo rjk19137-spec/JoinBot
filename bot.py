@@ -167,57 +167,74 @@ def _stat_inc(field):
 
 
 def _copy_saved_message(doc, destination_chat_id, user, chat=None):
-    """Copy the original Telegram message and restore saved inline keyboard."""
-    source = doc.get("source") or {}
-    source_chat_id = int(source.get("chat_id") or 0)
-    source_message_id = int(source.get("message_id") or 0)
-    if not source_chat_id or not source_message_id:
-        return {"ok": False, "description": "No saved source message"}
-    copied = tg("copyMessage", {"chat_id": int(destination_chat_id), "from_chat_id": source_chat_id, "message_id": source_message_id})
-    if not copied.get("ok"):
-        log.warning("copyMessage failed: %s", copied.get("description"))
-        return copied
-    new_id = int((copied.get("result") or {}).get("message_id") or 0)
-    if not new_id:
-        return copied
+    """Recreate a saved message from MongoDB data; no source chat/message is required."""
+    content_type = doc.get("content_type") or "text"
     markup = doc.get("reply_markup")
-    if markup:
-        edited_markup = tg("editMessageReplyMarkup", {"chat_id": int(destination_chat_id), "message_id": new_id, "reply_markup": markup})
-        if not edited_markup.get("ok"):
-            log.warning("Could not restore inline keyboard: %s", edited_markup.get("description"))
     text = doc.get("text")
     caption = doc.get("caption")
-    if text and any(token in text for token in ("{mention}", "{chat}", "{bot_mention}")):
-        edited = tg("editMessageText", {"chat_id": int(destination_chat_id), "message_id": new_id, "text": _replace_vars(text, user, chat), "parse_mode": "HTML", "disable_web_page_preview": True, **({"reply_markup": markup} if markup else {})})
-        if not edited.get("ok"):
-            log.warning("Could not personalize copied text: %s", edited.get("description"))
-    elif caption and any(token in caption for token in ("{mention}", "{chat}", "{bot_mention}")):
-        edited = tg("editMessageCaption", {"chat_id": int(destination_chat_id), "message_id": new_id, "caption": _replace_vars(caption, user, chat), "parse_mode": "HTML", **({"reply_markup": markup} if markup else {})})
-        if not edited.get("ok"):
-            log.warning("Could not personalize copied caption: %s", edited.get("description"))
-    return copied
+    has_vars = any(token in str(text or caption or "") for token in ("{mention}", "{chat}", "{bot_mention}"))
+    payload = {"chat_id": int(destination_chat_id)}
+    if content_type == "text":
+        payload["text"] = _replace_vars(text or "", user, chat) if has_vars else (text or "")
+        if has_vars:
+            payload["parse_mode"] = "HTML"
+        elif doc.get("entities"):
+            payload["entities"] = doc["entities"]
+        payload["disable_web_page_preview"] = True
+        method = "sendMessage"
+    else:
+        file_id = doc.get("media_file_id")
+        if not file_id:
+            return {"ok": False, "description": "Saved media file_id is missing"}
+        payload[{"photo":"photo","video":"video","document":"document","animation":"animation","audio":"audio","voice":"voice","video_note":"video_note","sticker":"sticker"}.get(content_type, "document")] = file_id
+        if content_type not in ("sticker", "video_note") and caption is not None:
+            payload["caption"] = _replace_vars(caption, user, chat) if has_vars else caption
+            if has_vars:
+                payload["parse_mode"] = "HTML"
+            elif doc.get("caption_entities"):
+                payload["caption_entities"] = doc["caption_entities"]
+        method = "send" + content_type.capitalize()
+        if content_type == "video_note":
+            method = "sendVideoNote"
+    if markup:
+        payload["reply_markup"] = markup
+    sent = tg(method, payload)
+    if not sent.get("ok"):
+        log.warning("Could not recreate saved message (%s): %s", method, sent.get("description"))
+    return sent
 
 
 def _message_metadata(message):
-    chat_id = int((message.get("chat") or {}).get("id") or 0)
-    message_id = int(message.get("message_id") or 0)
-    if not chat_id or not message_id:
+    """Persist the message payload itself in MongoDB; never depend on the source message remaining in Telegram."""
+    media_fields = ("photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker")
+    content_type = next((k for k in media_fields if message.get(k)), "text" if message.get("text") is not None else "other")
+    media_file_id = None
+    if content_type == "photo":
+        photos = message.get("photo") or []
+        if photos:
+            media_file_id = photos[-1].get("file_id")
+    elif content_type in media_fields:
+        item = message.get(content_type) or {}
+        media_file_id = item.get("file_id")
+    if content_type == "other" or (content_type != "text" and not media_file_id):
         return None
     return {
-        "source": {"chat_id": chat_id, "message_id": message_id},
         "saved_at": datetime.utcnow(),
         "text": message.get("text"),
         "entities": message.get("entities"),
         "caption": message.get("caption"),
         "caption_entities": message.get("caption_entities"),
         "reply_markup": message.get("reply_markup"),
-        "content_type": next((k for k in ("text", "photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker") if message.get(k)), "other"),
+        "content_type": content_type,
+        "media_file_id": media_file_id,
+        "media_file_unique_id": ((message.get(content_type) or {}).get("file_unique_id") if content_type not in ("text", "photo") else None),
+        "media": (message.get(content_type) if content_type not in ("text", "photo") else None),
     }
 
 
 def _send_saved_start(chat_id, user):
     doc = _db_get("start_message")
-    if doc and doc.get("source"):
+    if doc and doc.get("content_type"):
         return _copy_saved_message(doc, chat_id, user)
     return send_text(chat_id, _replace_vars(DEFAULT_START, user), parse_mode="HTML", disable_web_page_preview=True)
 
