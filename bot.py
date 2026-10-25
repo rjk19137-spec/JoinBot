@@ -189,6 +189,61 @@ def _report_text(user, chat):
     )
 
 
+def _personalize_join_template(template, user, chat):
+    import html
+    first = str(user.get("first_name") or "").strip()
+    last = str(user.get("last_name") or "").strip()
+    full_name = " ".join(part for part in (first, last) if part).strip() or "User"
+    user_id = int(user.get("id") or 0)
+    mention = f'<a href="tg://user?id={user_id}">{html.escape(full_name)}</a>' if user_id else html.escape(full_name)
+    chat_name = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "Unknown")
+    text = str(template or "")
+    text = text.replace("{mention}", mention).replace("{chat}", html.escape(chat_name))
+    return text
+
+
+def _send_personalized_join_message(saved, user, chat, user_chat_id):
+    if not saved or not user_chat_id:
+        return
+    source = tg("getChat", {"chat_id": saved["chat_id"]})
+    pinned = (source.get("result") or {}).get("pinned_message") if source.get("ok") else None
+    if not isinstance(pinned, dict) or int(pinned.get("message_id") or 0) != int(saved["message_id"]):
+        log.warning("Saved join-message pin changed before delivery")
+        return
+    template = pinned.get("text")
+    caption = pinned.get("caption")
+    if template is not None and ("{mention}" in template or "{chat}" in template):
+        personalized = _personalize_join_template(template, user, chat)
+        sent = tg("sendMessage", {
+            "chat_id": user_chat_id,
+            "text": personalized,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        })
+        if not sent.get("ok"):
+            log.warning("Personalized join text failed: %s", sent)
+        return
+    copied = tg("copyMessage", {
+        "chat_id": user_chat_id,
+        "from_chat_id": int(saved["chat_id"]),
+        "message_id": int(saved["message_id"]),
+    })
+    if not copied.get("ok"):
+        log.warning("Join message copy failed: %s", copied)
+        return
+    if caption is not None and ("{mention}" in caption or "{chat}" in caption):
+        personalized = _personalize_join_template(caption, user, chat)
+        new_id = int((copied.get("result") or {}).get("message_id") or 0)
+        edited = tg("editMessageCaption", {
+            "chat_id": user_chat_id,
+            "message_id": new_id,
+            "caption": personalized,
+            "parse_mode": "HTML",
+        })
+        if not edited.get("ok"):
+            log.warning("Personalized join caption failed: %s", edited)
+
+
 def handle_join_request(update):
     join = update.get("chat_join_request") or {}
     chat = join.get("chat") or {}
@@ -212,13 +267,7 @@ def handle_join_request(update):
     # for up to five minutes, even if they have not started the bot.
     user_chat_id = int(join.get("user_chat_id") or 0)
     if saved and user_chat_id:
-        copied = tg("copyMessage", {
-            "chat_id": user_chat_id,
-            "from_chat_id": int(saved["chat_id"]),
-            "message_id": int(saved["message_id"]),
-        })
-        if not copied.get("ok"):
-            log.warning("Join message copy failed chat=%s user=%s: %s", chat_id, user_id, copied)
+        _send_personalized_join_message(saved, user, chat, user_chat_id)
 
     report = _report_text(user, chat)
     # All reports go to the central channel, never as a global-admin DM.
