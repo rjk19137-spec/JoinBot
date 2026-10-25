@@ -703,18 +703,31 @@ def _acquire_poller_lease():
     if not mongo_ready:
         log.error("MongoDB is required for safe single-poller coordination; polling will not start")
         return False
-    now = datetime.utcnow()
+    from datetime import timedelta
+    now = datetime.utcnow().replace(microsecond=0)
+    expires = now + timedelta(seconds=75)
     try:
+        # Do not upsert with a conditional filter: MongoDB attempts an insert when
+        # another live lease exists, causing repeated E11000 duplicate-key errors.
         lease = mongo_db.settings.find_one_and_update(
             {"_id": "poller_lease", "$or": [{"expires_at": {"$lte": now}}, {"owner": poller_owner}]},
-            {"$set": {"owner": poller_owner, "expires_at": datetime.utcnow().replace(microsecond=0) + __import__("datetime").timedelta(seconds=75)}},
-            upsert=True,
+            {"$set": {"owner": poller_owner, "expires_at": expires}},
+            upsert=False,
             return_document=ReturnDocument.AFTER,
         )
-        return bool(lease and lease.get("owner") == poller_owner)
-    except Exception as exc:
-        # Duplicate-key means another instance currently owns the lease.
-        log.info("Poller lease unavailable: %s", exc)
+        if lease:
+            return lease.get("owner") == poller_owner
+        # No lease document yet? Insert once. A concurrent insert is expected and safe.
+        try:
+            mongo_db.settings.insert_one({"_id": "poller_lease", "owner": poller_owner, "expires_at": expires})
+            log.info("JoinBot acquired exclusive polling lease")
+            return True
+        except Exception as insert_exc:
+            if getattr(insert_exc, "code", None) == 11000:
+                return False
+            raise
+    except Exception:
+        log.exception("Could not acquire poller lease")
         return False
 
 
