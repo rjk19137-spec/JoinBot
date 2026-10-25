@@ -105,7 +105,7 @@ def _replace_settings_document(key, values):
 
 def get_join_message():
     doc = _db_get("join_message")
-    return doc.get("source") if doc and doc.get("enabled") else None
+    return doc if doc and doc.get("enabled") else None
 
 
 def save_join_message_from_admin(message):
