@@ -481,19 +481,28 @@ def _send_saved_start(chat_id, user):
     if doc and doc.get("content_type"):
         return _copy_saved_message(doc, chat_id, user)
 
-    # Built-in default: use the original image from assets/default_start.jpg when present.
-    # Until the image is uploaded to the repo, keep /start working with the text fallback.
-    import os
+    # Built-in default: send the uploaded image bytes unchanged from assets/default_start.jpg.
+    # Detect the actual format because GitHub uploads may be renamed without conversion.
     from pathlib import Path
     image_path = Path(__file__).resolve().parent / "assets" / "default_start.jpg"
     caption = _replace_vars(DEFAULT_START, user)
     if image_path.is_file():
         try:
             with image_path.open("rb") as image_file:
+                signature = image_file.read(8)
+                image_file.seek(0)
+                if signature.startswith(b"\\x89PNG\\r\\n\\x1a\\n"):
+                    upload_name, mime_type = "default_start.png", "image/png"
+                elif signature.startswith(b"\\xff\\xd8\\xff"):
+                    upload_name, mime_type = "default_start.jpg", "image/jpeg"
+                elif signature.startswith((b"GIF87a", b"GIF89a")):
+                    upload_name, mime_type = "default_start.gif", "image/gif"
+                else:
+                    upload_name, mime_type = image_path.name, "application/octet-stream"
                 response = http.post(
                     f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
                     data={"chat_id": str(int(chat_id)), "caption": caption, "parse_mode": "HTML"},
-                    files={"photo": ("default_start.jpg", image_file, "image/jpeg")},
+                    files={"photo": (upload_name, image_file, mime_type)},
                     timeout=60,
                 )
             result = response.json()
