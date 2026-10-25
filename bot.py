@@ -210,6 +210,11 @@ def process_update(update):
 def poll_loop():
     global offset
     log.info("JoinBot polling loop started")
+    # This service now owns updates for the bot token; remove the old Post webhook
+    # without dropping pending updates before switching to long polling.
+    webhook = tg("deleteWebhook", {"drop_pending_updates": False})
+    if not webhook.get("ok"):
+        log.warning("Could not clear existing webhook before polling: %s", webhook)
     while True:
         try:
             result = tg("getUpdates", {
