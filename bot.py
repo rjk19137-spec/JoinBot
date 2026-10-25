@@ -43,6 +43,8 @@ startmessage_lock = threading.Lock()
 started_at = time.time()
 poller_owner = f"{os.environ.get('RENDER_INSTANCE_ID', 'local')}:{uuid.uuid4().hex}"
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
+_bot_mention_cache = {"value": None, "expires_at": 0.0}
+_bot_mention_cache_lock = threading.Lock()
 mongo_client = None
 mongo_db = None
 media_bucket = None
@@ -154,14 +156,25 @@ def clear_join_message():
 
 
 def _bot_mention():
-    result = tg("getMe")
+    # getMe is a network round-trip; cache it so /start does not wait on Telegram every time.
+    now = time.monotonic()
+    with _bot_mention_cache_lock:
+        if _bot_mention_cache["value"] and now < _bot_mention_cache["expires_at"]:
+            return _bot_mention_cache["value"]
+    result = tg("getMe", timeout=5)
     bot = (result.get("result") or {}) if result.get("ok") else {}
     name = str(bot.get("first_name") or bot.get("username") or "JoinBot")
     username = str(bot.get("username") or "")
     if username:
         import html
-        return f'<a href="https://t.me/{html.escape(username)}">{html.escape(name)}</a>'
-    return name
+        value = f'<a href="https://t.me/{html.escape(username)}">{html.escape(name)}</a>'
+    else:
+        value = name
+    if result.get("ok"):
+        with _bot_mention_cache_lock:
+            _bot_mention_cache["value"] = value
+            _bot_mention_cache["expires_at"] = time.monotonic() + 3600
+    return value
 
 
 def _user_mention(user):
@@ -287,20 +300,25 @@ def _copy_saved_message(doc, destination_chat_id, user, chat=None):
         return tg("sendMessage", payload)
 
     media_id = doc.get("mongo_media_id")
-    if not media_id:
-        return {"ok": False, "description": "Message media is not stored in MongoDB"}
+    original_file_id = doc.get("telegram_file_id")
+    if not media_id and not original_file_id:
+        return {"ok": False, "description": "Message media is not stored"}
     if content_type == "video_note":
-        # Telegram Bot API video-note upload uses a file field named video_note.
-        return _send_stored_media("sendVideoNote", {"chat_id": int(destination_chat_id), "video_note": "attach://mediafile"}, media_id)
+        # Reuse Telegram's file_id for a fast send; fall back to GridFS bytes for older configs.
+        video_payload = {"chat_id": int(destination_chat_id), "video_note": original_file_id or "attach://mediafile"}
+        return tg("sendVideoNote", video_payload) if original_file_id else _send_stored_media("sendVideoNote", video_payload, media_id)
     if content_type == "sticker":
-        return _send_stored_media("sendSticker", {"chat_id": int(destination_chat_id), "sticker": "attach://mediafile", **({"reply_markup": markup} if markup else {})}, media_id)
-    # Re-send photos as photos to preserve Telegram's normal media preview/caption layout.
-    # Telegram may recompress sendPhoto uploads; sending as a document preserves bytes but changes layout.
+        sticker_payload = {"chat_id": int(destination_chat_id), "sticker": original_file_id or "attach://mediafile"}
+        if markup:
+            sticker_payload["reply_markup"] = markup
+        return tg("sendSticker", sticker_payload) if original_file_id else _send_stored_media("sendSticker", sticker_payload, media_id)
+    # Reuse Telegram's file_id to avoid downloading and re-uploading media on every /start.
+    # This keeps normal photo layout and is much faster; GridFS remains the durable fallback.
     media_key = {"photo":"photo", "video":"video", "document":"document", "animation":"animation", "audio":"audio", "voice":"voice"}.get(content_type)
     method = {"photo":"sendPhoto", "video":"sendVideo", "document":"sendDocument", "animation":"sendAnimation", "audio":"sendAudio", "voice":"sendVoice"}.get(content_type)
     if not media_key or not method:
         return {"ok": False, "description": f"Unsupported saved media type: {content_type}"}
-    payload[media_key] = "attach://mediafile"
+    payload[media_key] = original_file_id if original_file_id else "attach://mediafile"
     if caption is not None:
         payload["caption"] = _replace_vars(caption, user, chat) if has_vars else caption
         if has_vars:
@@ -309,7 +327,7 @@ def _copy_saved_message(doc, destination_chat_id, user, chat=None):
             payload["caption_entities"] = doc["caption_entities"]
     if markup:
         payload["reply_markup"] = markup
-    return _send_stored_media(method, payload, media_id)
+    return tg(method, payload) if original_file_id else _send_stored_media(method, payload, media_id)
 
 def _message_metadata(message):
     """Save message text/entities/keyboard and store media bytes in MongoDB GridFS."""
@@ -339,6 +357,7 @@ def _message_metadata(message):
         if not stored_media_id:
             return None
         metadata["mongo_media_id"] = stored_media_id
+        metadata["telegram_file_id"] = file_id
         if content_type == "photo":
             metadata["media_file_unique_id"] = (photos[-1].get("file_unique_id") if photos else None)
         else:
