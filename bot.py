@@ -184,11 +184,119 @@ def _user_mention(user):
     return f'<a href="tg://user?id={uid}">{html.escape(name)}</a>' if uid else html.escape(name)
 
 
-def _replace_vars(template, user, chat=None):
+def _utf16_len(value):
+    return len(str(value).encode("utf-16-le")) // 2
+
+
+def _replace_vars_with_entities(template, entities, user, chat=None):
+    """Substitute variables while preserving Telegram formatting entities and adding clickable links."""
     import html
+    text = str(template or "")
     chat = chat or {}
+    first = str(user.get("first_name") or "").strip()
+    last = str(user.get("last_name") or "").strip()
+    user_name = " ".join(part for part in (first, last) if part).strip() or "there"
+    user_id = int(user.get("id") or 0)
+    bot_name = str(os.environ.get("BOT_DISPLAY_NAME", "JoinBot")).strip() or "JoinBot"
+    bot_username = str(os.environ.get("BOT_USERNAME", "")).strip().lstrip("@")
+    # Prefer cached getMe data; fallback is intentionally non-blocking on the common path.
+    cached_bot = _bot_mention_cache.get("value")
+    if cached_bot:
+        import re
+        match = re.search(r'<a href="https://t.me/([^"]+)">([^<]+)</a>', cached_bot)
+        if match:
+            bot_username = html.unescape(match.group(1))
+            bot_name = html.unescape(match.group(2))
     chat_name = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "this chat")
-    return str(template or "").replace("{mention}", _user_mention(user)).replace("{chat}", html.escape(chat_name)).replace("{bot_mention}", _bot_mention())
+    replacements = {
+        "{mention}": (user_name, {"type": "text_mention", "user": {"id": user_id, "is_bot": bool(user.get("is_bot")), "first_name": str(user.get("first_name") or user_name), **({"last_name": user["last_name"]} if user.get("last_name") else {}), **({"username": user["username"]} if user.get("username") else {})}} if user_id else None),
+        "{chat}": (chat_name, None),
+        "{bot_mention}": (bot_name, {"type": "text_link", "url": f"https://t.me/{bot_username}"} if bot_username else None),
+    }
+    # Work in Python character offsets for safe slicing, then translate to Telegram UTF-16 offsets.
+    matches = []
+    for token, (value, link_entity) in replacements.items():
+        pos = 0
+        while True:
+            pos = text.find(token, pos)
+            if pos < 0:
+                break
+            matches.append((pos, pos + len(token), token, value, link_entity))
+            pos += len(token)
+    matches.sort(key=lambda item: item[0])
+    if not matches:
+        return text, entities or []
+    # Ignore overlapping tokens defensively.
+    clean = []
+    last_end = -1
+    for item in matches:
+        if item[0] >= last_end:
+            clean.append(item)
+            last_end = item[1]
+    original_entities = [dict(e) for e in (entities or [])]
+    # Track formatting entities in character positions, using UTF-16 lengths for Telegram offsets.
+    def char_index_from_utf16(value, target):
+        count = 0
+        for i, ch in enumerate(value):
+            if count >= target:
+                return i
+            count += _utf16_len(ch)
+        return len(value)
+    converted = []
+    for ent in original_entities:
+        a = char_index_from_utf16(text, int(ent.get("offset", 0)))
+        b = char_index_from_utf16(text, int(ent.get("offset", 0)) + int(ent.get("length", 0)))
+        converted.append((a, b, ent))
+    pieces = []
+    cursor = 0
+    added_entities = []
+    new_char_pos = 0
+    for a, b, token, value, link_entity in clean:
+        pieces.append(text[cursor:a])
+        new_char_pos += len(text[cursor:a])
+        replacement_start = new_char_pos
+        pieces.append(value)
+        new_char_pos += len(value)
+        replacement_end = new_char_pos
+        # Keep any existing bold/italic/underline/monospace/etc. entity that covered the token.
+        for ea, eb, ent in converted:
+            if ea <= a and eb >= b:
+                adjusted = dict(ent)
+                adjusted["_char_start"] = replacement_start
+                adjusted["_char_end"] = replacement_end
+                added_entities.append(adjusted)
+        if link_entity:
+            adjusted_link = dict(link_entity)
+            adjusted_link["_char_start"] = replacement_start
+            adjusted_link["_char_end"] = replacement_end
+            added_entities.append(adjusted_link)
+        cursor = b
+    pieces.append(text[cursor:])
+    new_text = "".join(pieces)
+    result_entities = []
+    # Map unaffected existing entities through all replacements.
+    for ea, eb, ent in converted:
+        covered = next((m for m in clean if ea <= m[0] and eb >= m[1]), None)
+        if covered:
+            continue
+        shift_a = sum(len(v) - (b - a) for a, b, _, v, _ in clean if b <= ea)
+        shift_b = sum(len(v) - (b - a) for a, b, _, v, _ in clean if b <= eb)
+        # If an entity crosses a token boundary, keep its range spanning the replacement.
+        a_new = ea + shift_a
+        b_new = eb + shift_b
+        if any(ea < a and eb > a for a, _, _, _, _ in clean):
+            a_new = ea + sum(len(v) - (b - a) for a, b, _, v, _ in clean if b <= ea)
+        if b_new > a_new:
+            result_entities.append({**ent, "offset": _utf16_len(new_text[:a_new]), "length": _utf16_len(new_text[a_new:b_new])})
+    for ent in added_entities:
+        a, b = ent.pop("_char_start"), ent.pop("_char_end")
+        result_entities.append({**ent, "offset": _utf16_len(new_text[:a]), "length": _utf16_len(new_text[a:b])})
+    return new_text, result_entities
+
+
+def _replace_vars(template, user, chat=None):
+    text, _ = _replace_vars_with_entities(template, [], user, chat)
+    return text
 
 
 def _stat_inc(field):
@@ -289,11 +397,13 @@ def _copy_saved_message(doc, destination_chat_id, user, chat=None):
     has_vars = any(token in str(template or "") for token in ("{mention}", "{chat}", "{bot_mention}"))
     payload = {"chat_id": int(destination_chat_id)}
     if content_type == "text":
-        payload["text"] = _replace_vars(text or "", user, chat) if has_vars else (text or "")
+        source_text = text or ""
         if has_vars:
-            payload["parse_mode"] = "HTML"
-        elif doc.get("entities"):
-            payload["entities"] = doc["entities"]
+            payload["text"], payload["entities"] = _replace_vars_with_entities(source_text, doc.get("entities"), user, chat)
+        else:
+            payload["text"] = source_text
+            if doc.get("entities"):
+                payload["entities"] = doc["entities"]
         payload["disable_web_page_preview"] = True
         if markup:
             payload["reply_markup"] = markup
@@ -320,11 +430,12 @@ def _copy_saved_message(doc, destination_chat_id, user, chat=None):
         return {"ok": False, "description": f"Unsupported saved media type: {content_type}"}
     payload[media_key] = original_file_id if original_file_id else "attach://mediafile"
     if caption is not None:
-        payload["caption"] = _replace_vars(caption, user, chat) if has_vars else caption
         if has_vars:
-            payload["parse_mode"] = "HTML"
-        elif doc.get("caption_entities"):
-            payload["caption_entities"] = doc["caption_entities"]
+            payload["caption"], payload["caption_entities"] = _replace_vars_with_entities(caption, doc.get("caption_entities"), user, chat)
+        else:
+            payload["caption"] = caption
+            if doc.get("caption_entities"):
+                payload["caption_entities"] = doc["caption_entities"]
     if markup:
         payload["reply_markup"] = markup
     return tg(method, payload) if original_file_id else _send_stored_media(method, payload, media_id)
