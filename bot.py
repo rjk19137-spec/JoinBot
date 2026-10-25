@@ -171,13 +171,15 @@ def handle_admin_message(message):
     user = message.get("from") or {}
     user_id = int(user.get("id") or 0)
     chat_id = int(chat.get("id") or 0)
-    if chat.get("type") != "private" or not is_global_admin(user_id):
+    if chat.get("type") != "private":
         return
     text = str(message.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
     if command == "/start":
         _send_saved_start(chat_id, user)
         _stat_inc("starts")
+        return
+    if not is_global_admin(user_id):
         return
     if command == "/setstart":
         with startmessage_lock:
@@ -277,44 +279,27 @@ def _personalize_join_template(template, user, chat):
 def _send_personalized_join_message(saved, user, chat, user_chat_id):
     if not saved or not user_chat_id:
         return
-    source = tg("getChat", {"chat_id": saved["chat_id"]})
-    pinned = (source.get("result") or {}).get("pinned_message") if source.get("ok") else None
-    if not isinstance(pinned, dict) or int(pinned.get("message_id") or 0) != int(saved["message_id"]):
-        log.warning("Saved join-message pin changed before delivery")
-        return
     stored = _db_get("join_message") or {}
+    source_chat_id = int(saved.get("chat_id") or 0)
+    source_message_id = int(saved.get("message_id") or 0)
     template = stored.get("text")
     caption = stored.get("caption")
-    if template is not None and ("{mention}" in template or "{chat}" in template):
-        personalized = _replace_vars(template, user, chat)
-        sent = tg("sendMessage", {
-            "chat_id": user_chat_id,
-            "text": personalized,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        })
+    # Preserve the original Telegram message (entities/media/keyboard) when no
+    # variable substitution is needed. For text templates, render HTML variables.
+    if template is not None and any(token in template for token in ("{mention}", "{chat}", "{bot_mention}")):
+        sent = send_text(user_chat_id, _replace_vars(template, user, chat), parse_mode="HTML", disable_web_page_preview=True)
         if not sent.get("ok"):
-            log.warning("Personalized join text failed: %s", sent)
+            log.warning("Personalized join text failed: %s", sent.get("description"))
         return
-    copied = tg("copyMessage", {
-        "chat_id": user_chat_id,
-        "from_chat_id": int(saved["chat_id"]),
-        "message_id": int(saved["message_id"]),
-    })
+    copied = tg("copyMessage", {"chat_id": user_chat_id, "from_chat_id": source_chat_id, "message_id": source_message_id})
     if not copied.get("ok"):
         log.warning("Join message copy failed: %s", copied)
         return
-    if caption is not None and ("{mention}" in caption or "{chat}" in caption):
-        personalized = _replace_vars(caption, user, chat)
+    if caption is not None and any(token in caption for token in ("{mention}", "{chat}", "{bot_mention}")):
         new_id = int((copied.get("result") or {}).get("message_id") or 0)
-        edited = tg("editMessageCaption", {
-            "chat_id": user_chat_id,
-            "message_id": new_id,
-            "caption": personalized,
-            "parse_mode": "HTML",
-        })
+        edited = tg("editMessageCaption", {"chat_id": user_chat_id, "message_id": new_id, "caption": _replace_vars(caption, user, chat), "parse_mode": "HTML", "reply_markup": stored.get("reply_markup")})
         if not edited.get("ok"):
-            log.warning("Personalized join caption failed: %s", edited)
+            log.warning("Personalized join caption failed: %s", edited.get("description"))
 
 
 def handle_join_request(update):
@@ -323,12 +308,13 @@ def handle_join_request(update):
     user = join.get("from") or {}
     chat_id = int(chat.get("id") or 0)
     user_id = int(user.get("id") or 0)
-    _stat_inc("requests")
     if not chat_id or not user_id:
         return
+    _stat_inc("requests")
     # Every incoming join request is handled automatically; no /on or /off.
     approved = tg("approveChatJoinRequest", {"chat_id": chat_id, "user_id": user_id})
     if not approved.get("ok"):
+        _stat_inc("failed")
         desc = str(approved.get("description") or "").lower()
         if "already" in desc and ("approve" in desc or "request" in desc):
             log.info("Request already processed for chat=%s user=%s", chat_id, user_id)
@@ -337,6 +323,7 @@ def handle_join_request(update):
         log.error("Could not approve request chat=%s user=%s: %s", chat_id, user_id, approved)
         return
 
+    _stat_inc("approved")
     _stat_inc("approved")
     saved = get_join_message()
     # Telegram's user_chat_id from a join request can be used to contact the user
