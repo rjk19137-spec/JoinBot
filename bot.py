@@ -6,6 +6,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import requests
+from pymongo import MongoClient
 from flask import Flask, jsonify, request
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -13,6 +14,8 @@ log = logging.getLogger("joinbot")
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 REPORTS_CHANNEL_ID = os.environ.get("REPORTS_CHANNEL_ID", "").strip()
+MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
+DEFAULT_START = "✦ <b>ＷＥＬＣＯＭＥ ＴＯ ＪＯＩＮＢＯＴ</b>\n\n👋 <i>Hello, {mention}!</i>\n\n⚡ <b>Approve join requests effortlessly with {bot_mention}.</b>\n\n<b>What can I do?</b>\nI automatically approve join requests. Simply make me an admin of your channel and grant me the required permissions.\n\n<i>✦ Simple • Fast • Automated</i>"
 ADMIN_IDS = set()
 for key in ("ADMIN_IDS", "ADMIN_IDS_2", "ADMIN_IDS_3", "ADMIN_ID"):
     for part in os.environ.get(key, "").replace(";", ",").split(","):
@@ -29,7 +32,24 @@ offset = 0
 poller_started = False
 poller_lock = threading.Lock()
 joinmessage_pending = set()
+startmessage_pending = set()
 joinmessage_lock = threading.Lock()
+startmessage_lock = threading.Lock()
+started_at = time.time()
+mongo_client = None
+mongo_db = None
+mongo_ready = False
+try:
+    if MONGODB_URI:
+        mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
+        mongo_client.admin.command("ping")
+        mongo_db = mongo_client.get_default_database() or mongo_client["joinbot"]
+        mongo_ready = True
+        log.info("MongoDB connected")
+    else:
+        log.warning("MONGODB_URI missing; database-backed features unavailable")
+except Exception:
+    log.exception("MongoDB connection failed")
 
 
 def tg(method, payload=None, timeout=35):
@@ -47,73 +67,93 @@ def tg(method, payload=None, timeout=35):
         return {"ok": False, "description": str(exc)}
 
 
-def _pinned_message():
-    if not REPORTS_CHANNEL_ID:
+def _db_get(key):
+    if not mongo_ready:
         return None
-    result = tg("getChat", {"chat_id": REPORTS_CHANNEL_ID})
-    if not result.get("ok"):
-        log.error("Could not inspect Reports Channel pinned message: %s", result)
+    try:
+        return mongo_db.settings.find_one({"_id": key})
+    except Exception:
+        log.exception("MongoDB read failed for %s", key)
         return None
-    pinned = (result.get("result") or {}).get("pinned_message")
-    return pinned if isinstance(pinned, dict) else None
 
 
-def _remove_saved_join_message(message_id):
-    if not REPORTS_CHANNEL_ID or not message_id:
-        return
-    tg("unpinChatMessage", {"chat_id": REPORTS_CHANNEL_ID, "message_id": int(message_id)})
-    deleted = tg("deleteMessage", {"chat_id": REPORTS_CHANNEL_ID, "message_id": int(message_id)})
-    if not deleted.get("ok"):
-        log.warning("Could not delete previous saved join message %s: %s", message_id, deleted)
+def _db_set(key, values):
+    if not mongo_ready:
+        return False
+    try:
+        mongo_db.settings.update_one({"_id": key}, {"$set": values}, upsert=True)
+        return True
+    except Exception:
+        log.exception("MongoDB write failed for %s", key)
+        return False
 
 
 def get_join_message():
-    # The single pinned post in the Reports Channel is the persistent store.
-    pinned = _pinned_message()
-    if not pinned:
-        return None
-    message_id = int(pinned.get("message_id") or 0)
-    if not message_id:
-        return None
-    return {"chat_id": int(REPORTS_CHANNEL_ID), "message_id": message_id}
+    doc = _db_get("join_message")
+    return doc.get("source") if doc and doc.get("enabled") else None
 
 
 def save_join_message_from_admin(message):
-    if not REPORTS_CHANNEL_ID:
+    chat_id = int((message.get("chat") or {}).get("id") or 0)
+    message_id = int(message.get("message_id") or 0)
+    if not mongo_ready or not chat_id or not message_id:
         return False
-    old = _pinned_message()
-    old_id = int(old.get("message_id") or 0) if old else 0
-    copied = tg("copyMessage", {
-        "chat_id": REPORTS_CHANNEL_ID,
-        "from_chat_id": int((message.get("chat") or {}).get("id") or 0),
-        "message_id": int(message.get("message_id") or 0),
-    })
-    if not copied.get("ok"):
-        log.error("Could not copy global join message into Reports Channel: %s", copied)
-        return False
-    new_id = int((copied.get("result") or {}).get("message_id") or 0)
-    if not new_id:
-        return False
-    pinned = tg("pinChatMessage", {
-        "chat_id": REPORTS_CHANNEL_ID,
-        "message_id": new_id,
-        "disable_notification": True,
-    })
-    if not pinned.get("ok"):
-        log.error("Could not pin global join message in Reports Channel: %s", pinned)
-        tg("deleteMessage", {"chat_id": REPORTS_CHANNEL_ID, "message_id": new_id})
-        return False
-    if old_id and old_id != new_id:
-        _remove_saved_join_message(old_id)
-    return True
+    values = {
+        "source": {"chat_id": chat_id, "message_id": message_id},
+        "enabled": True,
+        "saved_at": datetime.utcnow(),
+        "text": message.get("text"),
+        "entities": message.get("entities"),
+        "caption": message.get("caption"),
+        "caption_entities": message.get("caption_entities"),
+        "reply_markup": message.get("reply_markup"),
+        "content_type": next((k for k in ("text", "photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker") if message.get(k)), "other"),
+    }
+    return _db_set("join_message", values)
 
 
 def clear_join_message():
-    old = _pinned_message()
-    if not old:
-        return True
-    _remove_saved_join_message(int(old.get("message_id") or 0))
-    return True
+    return _db_set("join_message", {"enabled": False, "source": None, "cleared_at": datetime.utcnow()} if mongo_ready else {})
+
+
+def _bot_mention():
+    result = tg("getMe")
+    bot = (result.get("result") or {}) if result.get("ok") else {}
+    name = str(bot.get("first_name") or bot.get("username") or "JoinBot")
+    username = str(bot.get("username") or "")
+    if username:
+        import html
+        return f'<a href="https://t.me/{html.escape(username)}">{html.escape(name)}</a>'
+    return name
+
+
+def _user_mention(user):
+    import html
+    uid = int(user.get("id") or 0)
+    name = " ".join(x for x in (str(user.get("first_name") or "").strip(), str(user.get("last_name") or "").strip()) if x) or "there"
+    return f'<a href="tg://user?id={uid}">{html.escape(name)}</a>' if uid else html.escape(name)
+
+
+def _replace_vars(template, user, chat=None):
+    import html
+    chat = chat or {}
+    chat_name = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "this chat")
+    return str(template or "").replace("{mention}", _user_mention(user)).replace("{chat}", html.escape(chat_name)).replace("{bot_mention}", _bot_mention())
+
+
+def _stat_inc(field):
+    if not mongo_ready:
+        return
+    try:
+        mongo_db.stats.update_one({"_id": "global"}, {"$inc": {field: 1}, "$set": {"updated_at": datetime.utcnow()}}, upsert=True)
+    except Exception:
+        log.exception("Could not update stats")
+
+
+def _send_saved_start(chat_id, user):
+    doc = _db_get("start_message")
+    template = doc.get("text") if doc and doc.get("text") else DEFAULT_START
+    return send_text(chat_id, _replace_vars(template, user), parse_mode="HTML", disable_web_page_preview=True)
 
 
 def send_text(chat_id, text, **kwargs):
@@ -136,40 +176,72 @@ def handle_admin_message(message):
     text = str(message.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
     if command == "/start":
-        send_text(chat_id, "JoinBot is active. It automatically approves join requests in chats where it is added and has the required Telegram permissions. Use /joinmessage to set one global message.")
+        _send_saved_start(chat_id, user)
+        _stat_inc("starts")
+        return
+    if command == "/setstart":
+        with startmessage_lock:
+            startmessage_pending.add(user_id)
+        send_text(chat_id, "✦ Set Start Message\\n\\nSend the text for /start. Telegram HTML formatting is supported.\\n\\nAvailable variables:\\n• {mention} — clickable user mention\\n• {bot_mention} — bot name with its Telegram link\\n\\nSend /cancel to cancel.")
+        return
+    if command == "/stats":
+        stats = mongo_db.stats.find_one({"_id": "global"}) if mongo_ready else {}
+        uptime = max(0, int(time.time() - started_at))
+        hours, rem = divmod(uptime, 3600)
+        mins = rem // 60
+        lines = ["✦ <b>JOINBOT LIVE STATS</b>", "", f"🗄️ Database: {'🟢 Connected' if mongo_ready else '🔴 Not configured'}", f"📥 Join requests: <b>{(stats or {}).get('requests', 0)}</b>", f"✅ Approved: <b>{(stats or {}).get('approved', 0)}</b>", f"❌ Failed approvals: <b>{(stats or {}).get('failed', 0)}</b>", f"✉️ /start uses: <b>{(stats or {}).get('starts', 0)}</b>", f"⏱ Uptime: <b>{hours}h {mins}m</b>"]
+        send_text(chat_id, "\\n".join(lines), parse_mode="HTML")
         return
     if command == "/joinmessage":
         with joinmessage_lock:
             joinmessage_pending.add(user_id)
-        send_text(
-            chat_id,
-            "Set Join Message\n\nPlease send the message or post you want the bot to send to users after their join requests are approved.\n\nYou can send text, photos, videos, or supported Telegram posts with formatting and inline buttons.\n\nTo disable the join message, send /empty. To cancel, send /cancel.",
-        )
+        send_text(chat_id, "✦ Set Join Message\\n\\nSend the message/media to deliver after approval. Formatting, URLs and inline buttons are supported.\\n\\nVariables (text/caption):\\n• {mention} — clickable user mention\\n• {chat} — destination chat name\\n• {bot_mention} — bot name with its Telegram link\\n\\n/empty disables it. /cancel cancels.")
         return
     if command == "/cancel":
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
+        with startmessage_lock:
+            startmessage_pending.discard(user_id)
         send_text(chat_id, "Cancelled. No changes were made.")
         return
     if command == "/empty":
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         if clear_join_message():
-            send_text(chat_id, "The global join message has been disabled. No extra message will be sent after future approvals.")
+            send_text(chat_id, "The saved join message has been disabled.")
         else:
-            send_text(chat_id, "Could not disable the join message. Check that the bot can manage messages in the Reports Channel.")
+            send_text(chat_id, "Could not disable it. Check that MONGODB_URI is configured and MongoDB is reachable.")
+        return
+    with startmessage_lock:
+        start_pending = user_id in startmessage_pending
+    if start_pending:
+        if not mongo_ready:
+            send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI in this JoinBot Render service.")
+            return
+        template = str(message.get("text") or "")
+        if not template:
+            send_text(chat_id, "Please send a text message. You may use Telegram HTML tags for formatting.")
+            return
+        if _db_set("start_message", {"text": template, "saved_at": datetime.utcnow()}):
+            with startmessage_lock:
+                startmessage_pending.discard(user_id)
+            send_text(chat_id, "✅ Custom /start message saved.")
+        else:
+            send_text(chat_id, "❌ Could not save the /start message.")
         return
     with joinmessage_lock:
         pending = user_id in joinmessage_pending
     if not pending:
         return
-    # The Reports Channel is the persistent store: keep only the latest saved post pinned.
+    if not mongo_ready:
+        send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI in this JoinBot Render service.")
+        return
     if save_join_message_from_admin(message):
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
-        send_text(chat_id, "Global join message saved in the Reports Channel. It will be copied to users after their join requests are approved.")
+        send_text(chat_id, "✅ Join message saved in MongoDB.")
     else:
-        send_text(chat_id, "Could not save the join message. Make sure the bot is an administrator in the Reports Channel with permission to post, pin, unpin, and delete messages.")
+        send_text(chat_id, "❌ Could not save the join message.")
 
 
 def _report_text(user, chat):
@@ -210,10 +282,11 @@ def _send_personalized_join_message(saved, user, chat, user_chat_id):
     if not isinstance(pinned, dict) or int(pinned.get("message_id") or 0) != int(saved["message_id"]):
         log.warning("Saved join-message pin changed before delivery")
         return
-    template = pinned.get("text")
-    caption = pinned.get("caption")
+    stored = _db_get("join_message") or {}
+    template = stored.get("text")
+    caption = stored.get("caption")
     if template is not None and ("{mention}" in template or "{chat}" in template):
-        personalized = _personalize_join_template(template, user, chat)
+        personalized = _replace_vars(template, user, chat)
         sent = tg("sendMessage", {
             "chat_id": user_chat_id,
             "text": personalized,
@@ -232,7 +305,7 @@ def _send_personalized_join_message(saved, user, chat, user_chat_id):
         log.warning("Join message copy failed: %s", copied)
         return
     if caption is not None and ("{mention}" in caption or "{chat}" in caption):
-        personalized = _personalize_join_template(caption, user, chat)
+        personalized = _replace_vars(caption, user, chat)
         new_id = int((copied.get("result") or {}).get("message_id") or 0)
         edited = tg("editMessageCaption", {
             "chat_id": user_chat_id,
@@ -250,6 +323,7 @@ def handle_join_request(update):
     user = join.get("from") or {}
     chat_id = int(chat.get("id") or 0)
     user_id = int(user.get("id") or 0)
+    _stat_inc("requests")
     if not chat_id or not user_id:
         return
     # Every incoming join request is handled automatically; no /on or /off.
@@ -259,9 +333,11 @@ def handle_join_request(update):
         if "already" in desc and ("approve" in desc or "request" in desc):
             log.info("Request already processed for chat=%s user=%s", chat_id, user_id)
             return
+        _stat_inc("failed")
         log.error("Could not approve request chat=%s user=%s: %s", chat_id, user_id, approved)
         return
 
+    _stat_inc("approved")
     saved = get_join_message()
     # Telegram's user_chat_id from a join request can be used to contact the user
     # for up to five minutes, even if they have not started the bot.
@@ -343,8 +419,9 @@ def health():
         "auto_approval": True,
         "joinmessage_configured": bool(saved),
         "reports_channel_configured": bool(REPORTS_CHANNEL_ID),
-        "database_required": False,
-        "storage": "reports_channel_pinned_message",
+        "database_required": True,
+        "database_connected": mongo_ready,
+        "storage": "mongodb",
     })
 
 
