@@ -6,6 +6,8 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import requests
+from bson import ObjectId
+from gridfs import GridFSBucket
 from pymongo import MongoClient
 from flask import Flask, jsonify, request
 
@@ -38,6 +40,7 @@ startmessage_lock = threading.Lock()
 started_at = time.time()
 mongo_client = None
 mongo_db = None
+media_bucket = None
 mongo_ready = False
 try:
     if MONGODB_URI:
@@ -47,6 +50,7 @@ try:
             mongo_db = mongo_client.get_default_database()
         except Exception:
             mongo_db = mongo_client["joinbot"]
+        media_bucket = GridFSBucket(mongo_db, bucket_name="joinbot_media")
         mongo_ready = True
         log.info("MongoDB connected")
     else:
@@ -166,13 +170,75 @@ def _stat_inc(field):
         log.exception("Could not update stats")
 
 
+def _download_and_store_media(file_id, content_type):
+    """Download Telegram media once and persist the bytes in MongoDB GridFS."""
+    if not mongo_ready or not media_bucket or not file_id:
+        return None
+    try:
+        file_info = tg("getFile", {"file_id": file_id})
+        if not file_info.get("ok"):
+            log.error("Telegram getFile failed while saving message media: %s", file_info.get("description"))
+            return None
+        file_path = (file_info.get("result") or {}).get("file_path")
+        if not file_path:
+            return None
+        response = http.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=60)
+        response.raise_for_status()
+        stored_id = media_bucket.upload_from_stream(
+            f"joinbot-{content_type}-{os.path.basename(file_path)}",
+            response.content,
+            metadata={"content_type": content_type, "telegram_file_id": file_id},
+        )
+        return str(stored_id)
+    except Exception:
+        log.exception("Could not store message media in MongoDB")
+        return None
+
+
+def _send_stored_media(method, payload, media_id):
+    """Upload bytes read from MongoDB GridFS to Telegram; never reuse source-message IDs."""
+    if not mongo_ready or not media_bucket:
+        return {"ok": False, "description": "MongoDB media storage unavailable"}
+    try:
+        stream = media_bucket.open_download_stream(ObjectId(media_id))
+        file_bytes = stream.read()
+        filename = "upload.bin"
+        mime = "application/octet-stream"
+        media_key = {"sendPhoto":"photo", "sendVideo":"video", "sendDocument":"document",
+                     "sendAnimation":"animation", "sendAudio":"audio", "sendVoice":"voice"}.get(method)
+        if media_key:
+            payload[media_key] = "attach://mediafile"
+        data = {}
+        files = {"mediafile": (filename, file_bytes, mime)}
+        for key, value in payload.items():
+            if key == "chat_id":
+                data[key] = str(value)
+            elif key == "reply_markup":
+                import json
+                data[key] = json.dumps(value, ensure_ascii=False)
+            elif key in ("caption_entities", "entities"):
+                import json
+                data[key] = json.dumps(value, ensure_ascii=False)
+            elif isinstance(value, (str, int, float, bool)):
+                data[key] = str(value).lower() if isinstance(value, bool) else str(value)
+            elif value is not None:
+                import json
+                data[key] = json.dumps(value, ensure_ascii=False)
+        response = http.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=data, files=files, timeout=90)
+        return response.json()
+    except Exception as exc:
+        log.exception("Could not send MongoDB-stored media")
+        return {"ok": False, "description": str(exc)}
+
+
 def _copy_saved_message(doc, destination_chat_id, user, chat=None):
-    """Recreate a saved message from MongoDB data; no source chat/message is required."""
+    """Recreate the saved message from MongoDB content and media bytes."""
     content_type = doc.get("content_type") or "text"
     markup = doc.get("reply_markup")
     text = doc.get("text")
     caption = doc.get("caption")
-    has_vars = any(token in str(text or caption or "") for token in ("{mention}", "{chat}", "{bot_mention}"))
+    template = text if text is not None else caption
+    has_vars = any(token in str(template or "") for token in ("{mention}", "{chat}", "{bot_mention}"))
     payload = {"chat_id": int(destination_chat_id)}
     if content_type == "text":
         payload["text"] = _replace_vars(text or "", user, chat) if has_vars else (text or "")
@@ -181,44 +247,40 @@ def _copy_saved_message(doc, destination_chat_id, user, chat=None):
         elif doc.get("entities"):
             payload["entities"] = doc["entities"]
         payload["disable_web_page_preview"] = True
-        method = "sendMessage"
-    else:
-        file_id = doc.get("media_file_id")
-        if not file_id:
-            return {"ok": False, "description": "Saved media file_id is missing"}
-        payload[{"photo":"photo","video":"video","document":"document","animation":"animation","audio":"audio","voice":"voice","video_note":"video_note","sticker":"sticker"}.get(content_type, "document")] = file_id
-        if content_type not in ("sticker", "video_note") and caption is not None:
-            payload["caption"] = _replace_vars(caption, user, chat) if has_vars else caption
-            if has_vars:
-                payload["parse_mode"] = "HTML"
-            elif doc.get("caption_entities"):
-                payload["caption_entities"] = doc["caption_entities"]
-        method = "send" + content_type.capitalize()
-        if content_type == "video_note":
-            method = "sendVideoNote"
+        if markup:
+            payload["reply_markup"] = markup
+        return tg("sendMessage", payload)
+
+    media_id = doc.get("mongo_media_id")
+    if not media_id:
+        return {"ok": False, "description": "Message media is not stored in MongoDB"}
+    if content_type == "video_note":
+        # Telegram Bot API video-note upload uses a file field named video_note.
+        return _send_stored_media("sendVideoNote", {"chat_id": int(destination_chat_id), "video_note": "attach://mediafile"}, media_id)
+    if content_type == "sticker":
+        return {"ok": False, "description": "Sticker re-upload is not supported by this saved-media sender"}
+    media_key = {"photo":"photo", "video":"video", "document":"document", "animation":"animation", "audio":"audio", "voice":"voice"}.get(content_type)
+    method = {"photo":"sendPhoto", "video":"sendVideo", "document":"sendDocument", "animation":"sendAnimation", "audio":"sendAudio", "voice":"sendVoice"}.get(content_type)
+    if not media_key or not method:
+        return {"ok": False, "description": f"Unsupported saved media type: {content_type}"}
+    payload[media_key] = "attach://mediafile"
+    if caption is not None:
+        payload["caption"] = _replace_vars(caption, user, chat) if has_vars else caption
+        if has_vars:
+            payload["parse_mode"] = "HTML"
+        elif doc.get("caption_entities"):
+            payload["caption_entities"] = doc["caption_entities"]
     if markup:
         payload["reply_markup"] = markup
-    sent = tg(method, payload)
-    if not sent.get("ok"):
-        log.warning("Could not recreate saved message (%s): %s", method, sent.get("description"))
-    return sent
-
+    return _send_stored_media(method, payload, media_id)
 
 def _message_metadata(message):
-    """Persist the message payload itself in MongoDB; never depend on the source message remaining in Telegram."""
+    """Save message text/entities/keyboard and store media bytes in MongoDB GridFS."""
     media_fields = ("photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker")
     content_type = next((k for k in media_fields if message.get(k)), "text" if message.get("text") is not None else "other")
-    media_file_id = None
-    if content_type == "photo":
-        photos = message.get("photo") or []
-        if photos:
-            media_file_id = photos[-1].get("file_id")
-    elif content_type in media_fields:
-        item = message.get(content_type) or {}
-        media_file_id = item.get("file_id")
-    if content_type == "other" or (content_type != "text" and not media_file_id):
+    if content_type == "other":
         return None
-    return {
+    metadata = {
         "saved_at": datetime.utcnow(),
         "text": message.get("text"),
         "entities": message.get("entities"),
@@ -226,10 +288,22 @@ def _message_metadata(message):
         "caption_entities": message.get("caption_entities"),
         "reply_markup": message.get("reply_markup"),
         "content_type": content_type,
-        "media_file_id": media_file_id,
-        "media_file_unique_id": ((message.get(content_type) or {}).get("file_unique_id") if content_type not in ("text", "photo") else None),
-        "media": (message.get(content_type) if content_type not in ("text", "photo") else None),
     }
+    if content_type != "text":
+        if not mongo_ready or not media_bucket:
+            return None
+        item = message.get(content_type) or {}
+        if content_type == "photo":
+            photos = message.get("photo") or []
+            file_id = photos[-1].get("file_id") if photos else None
+        else:
+            file_id = item.get("file_id")
+        stored_media_id = _download_and_store_media(file_id, content_type)
+        if not stored_media_id:
+            return None
+        metadata["mongo_media_id"] = stored_media_id
+        metadata["media_file_unique_id"] = item.get("file_unique_id")
+    return metadata
 
 
 def _send_saved_start(chat_id, user):
