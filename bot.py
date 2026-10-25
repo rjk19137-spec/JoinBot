@@ -43,7 +43,10 @@ try:
     if MONGODB_URI:
         mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
         mongo_client.admin.command("ping")
-        mongo_db = mongo_client.get_default_database() or mongo_client["joinbot"]
+        try:
+            mongo_db = mongo_client.get_default_database()
+        except Exception:
+            mongo_db = mongo_client["joinbot"]
         mongo_ready = True
         log.info("MongoDB connected")
     else:
