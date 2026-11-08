@@ -18,7 +18,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("joinbot")
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-REPORTS_CHANNEL_ID = os.environ.get("REPORTS_CHANNEL_ID", "").strip()
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
 DEFAULT_START = "✦ <b>𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐉𝐎𝐈𝐍 𝐁𝐎𝐓</b> ✦\n\n<i>Hello</i> <i>{mention}</i>,\n\n⚡ <b>Approve join requests effortlessly with {bot_mention}.</b>\n\n<b>What can I do?</b>\nI automatically approve join requests.\nJust make me an admin of your channel and grant me the required permissions."
 ADMIN_IDS = set()
@@ -634,23 +633,6 @@ def handle_admin_message(message):
         send_text(chat_id, "❌ Could not save the join message.")
 
 
-def _report_text(user, chat):
-    import html
-    from datetime import datetime
-    name = (str(user.get("first_name") or "") + " " + str(user.get("last_name") or "")).strip() or "Unknown"
-    username = "@" + str(user.get("username")) if user.get("username") else "Not available"
-    chat_name = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "Unknown")
-    stamp = datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%d %b %Y, %I:%M %p IST")
-    return (
-        f"Name: <code>{html.escape(name)}</code>\n"
-        f"Username: <code>{html.escape(username)}</code>\n"
-        f"User ID: <code>{int(user.get('id') or 0)}</code>\n"
-        f"Chat: <code>{html.escape(chat_name)}</code>\n"
-        f"Chat ID: <code>{int(chat.get('id') or 0)}</code>\n"
-        f"Time: <code>{stamp}</code>"
-    )
-
-
 def _personalize_join_template(template, user, chat):
     import html
     first = str(user.get("first_name") or "").strip()
@@ -708,30 +690,6 @@ def handle_join_request(update):
     if saved and user_chat_id:
         _send_personalized_join_message(saved, user, chat, user_chat_id)
 
-    report = _report_text(user, chat)
-    # All reports go to the central channel, never as a global-admin DM.
-    if REPORTS_CHANNEL_ID:
-        sent = send_text(REPORTS_CHANNEL_ID, report, parse_mode="HTML")
-        if not sent.get("ok"):
-            log.error("Reports channel delivery failed: %s", sent)
-    else:
-        log.error("REPORTS_CHANNEL_ID is not configured")
-
-    # Send the report only to the originating chat's owner (creator), never its admins.
-    owner_result = tg("getChatAdministrators", {"chat_id": chat_id})
-    if not owner_result.get("ok"):
-        log.error("Could not look up owner for chat=%s: %s", chat_id, owner_result)
-        return
-    for member in owner_result.get("result") or []:
-        if member.get("status") != "creator":
-            continue
-        owner = member.get("user") or {}
-        owner_id = int(owner.get("id") or 0)
-        if owner_id > 0 and not owner.get("is_bot"):
-            delivered = send_text(owner_id, report, parse_mode="HTML")
-            if not delivered.get("ok"):
-                log.info("Could not DM originating chat owner %s (chat %s): %s", owner_id, chat_id, delivered.get("description"))
-        break
 
 
 def process_update(update):
@@ -834,12 +792,11 @@ def poll_loop():
 def health():
     saved = get_join_message()
     return jsonify({
-        "ok": bool(BOT_TOKEN and REPORTS_CHANNEL_ID and mongo_ready),
+        "ok": bool(BOT_TOKEN and mongo_ready),
         "system": "JoinBot",
         "public_mode": True,
         "auto_approval": True,
         "joinmessage_configured": bool(saved),
-        "reports_channel_configured": bool(REPORTS_CHANNEL_ID),
         "database_required": True,
         "database_connected": mongo_ready,
         "polling_lock": "mongodb lease",
