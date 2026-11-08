@@ -847,6 +847,38 @@ def health():
     })
 
 
+
+def configure_bot_commands():
+    """Publish a clean public command menu and a full admin menu in private chats."""
+    public_commands = [
+        {"command": "start", "description": "Start the bot / show welcome message"},
+    ]
+    admin_commands = public_commands + [
+        {"command": "setstart", "description": "Set or update the /start message"},
+        {"command": "default", "description": "Restore the built-in /start message"},
+        {"command": "joinmessage", "description": "Set the message sent after approval"},
+        {"command": "empty", "description": "Disable the saved join message"},
+        {"command": "stats", "description": "View bot statistics and uptime"},
+        {"command": "cancel", "description": "Cancel an active message setup"},
+    ]
+
+    # Keep the public menu minimal; admin commands are exposed only to configured admins.
+    result = tg("setMyCommands", {"commands": public_commands}, timeout=10)
+    if not result.get("ok"):
+        log.warning("Could not set public Telegram commands: %s", result.get("description"))
+
+    for admin_id in ADMIN_IDS:
+        result = tg("setMyCommands", {
+            "commands": admin_commands,
+            "scope": {"type": "chat", "chat_id": admin_id},
+        }, timeout=10)
+        if not result.get("ok"):
+            log.warning(
+                "Could not set Telegram admin commands for %s: %s",
+                admin_id, result.get("description"),
+            )
+
+
 def start_poller():
     global poller_started
     with poller_lock:
@@ -856,6 +888,7 @@ def start_poller():
     if not BOT_TOKEN:
         log.error("BOT_TOKEN is missing; Telegram polling is disabled")
         return
+    configure_bot_commands()
     threading.Thread(target=poll_loop, daemon=True, name="joinbot-poller").start()
 
 
