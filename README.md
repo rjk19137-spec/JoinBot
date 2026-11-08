@@ -5,7 +5,6 @@ Telegram join-request automation bot.
 ## Render environment variables
 
 - `BOT_TOKEN`: Telegram bot token.
-- `REPORTS_CHANNEL_ID`: central reports channel ID. Used only for join reports.
 - `MONGODB_URI`: MongoDB connection URI for saved messages and persistent statistics.
 - `ADMIN_IDS` and optionally `ADMIN_IDS_2`, `ADMIN_IDS_3`, `ADMIN_ID`: comma-separated Telegram user IDs allowed to use administrative commands.
 
@@ -36,7 +35,7 @@ Text variables are rendered as HTML so standard Telegram bold, italic, links and
 ## Behaviour
 
 - Automatically approves join requests where the bot has administrator status and the required permissions.
-- Sends join reports to `REPORTS_CHANNEL_ID` and attempts a private report to the originating chat's creator.
-- Stores message configuration and persistent activity counters in MongoDB; Reports Channel is for reports only.
+- Automatically approves requests without sending reports to a reports channel or chat owner.
+- Stores message configuration and persistent activity counters in MongoDB.
 - `/stats` counts requests, successful approvals, failed approvals, start-message uses, and current process uptime.
 - Run exactly one polling instance with the bot token.
