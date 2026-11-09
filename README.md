@@ -14,7 +14,8 @@ Telegram join-request automation bot.
 - `/setstart`: configure the public start message.
 - `/joinmessage`: save a global message/media post to send after successful join-request approval.
 - `/empty`: disable the saved join message only; it does not clear the start message.
-- `/stats`: show live counters and service uptime.
+- `/stats`: show live counters, registered users, and service uptime.
+- `/broadcast`: copy the next message you send to all registered users, preserving Telegram formatting, media, GIFs, and inline buttons. Broadcast content is not stored.
 - `/cancel`: cancel an active message setup.
 
 Only user IDs configured in the Render admin variables can use administrative commands. Anyone can use `/start`.
@@ -35,7 +36,9 @@ Text variables are rendered as HTML so standard Telegram bold, italic, links and
 ## Behaviour
 
 - Automatically approves join requests where the bot has administrator status and the required permissions.
-- Automatically approves requests without sending reports to a reports channel or chat owner.
+- Automatically approves join requests; no reports-channel feature is used.
 - Stores message configuration and persistent activity counters in MongoDB.
+- Stores only registered users' Telegram IDs, with automatic one-year expiry using a MongoDB TTL index.
+- Broadcast messages are copied directly from the admin's chat and are never saved by the bot.
 - `/stats` counts requests, successful approvals, failed approvals, start-message uses, and current process uptime.
 - Run exactly one polling instance with the bot token.
