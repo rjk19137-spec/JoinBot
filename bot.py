@@ -4,7 +4,7 @@ import threading
 import logging
 import mimetypes
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from pymongo import ReturnDocument
 
@@ -37,6 +37,7 @@ poller_started = False
 poller_lock = threading.Lock()
 joinmessage_pending = set()
 startmessage_pending = set()
+broadcast_pending = set()
 joinmessage_lock = threading.Lock()
 startmessage_lock = threading.Lock()
 started_at = time.time()
@@ -48,6 +49,7 @@ mongo_client = None
 mongo_db = None
 media_bucket = None
 mongo_ready = False
+users_collection = None
 try:
     if MONGODB_URI:
         mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
@@ -58,7 +60,10 @@ try:
             mongo_db = mongo_client["joinbot"]
         media_bucket = GridFSBucket(mongo_db, bucket_name="joinbot_media")
         mongo_ready = True
-        log.info("MongoDB connected")
+        users_collection = mongo_db.users
+        # MongoDB's TTL monitor removes expired ID-only registration records automatically.
+        users_collection.create_index("expires_at", expireAfterSeconds=0, name="user_id_expiry_ttl")
+        log.info("MongoDB connected; user ID expiry index ready")
     else:
         log.warning("MONGODB_URI missing; database-backed features unavailable")
 except Exception:
@@ -78,6 +83,74 @@ def tg(method, payload=None, timeout=35):
     except Exception as exc:
         log.exception("Telegram API error for %s: %s", method, exc)
         return {"ok": False, "description": str(exc)}
+
+
+def send_chat_action(chat_id, action="typing"):
+    """Show Telegram's native temporary action in the admin's private chat."""
+    if chat_id:
+        return tg("sendChatAction", {"chat_id": int(chat_id), "action": action}, timeout=8)
+    return {"ok": False, "description": "Missing chat ID"}
+
+
+def _action_for_message(message):
+    if message.get("photo"):
+        return "upload_photo"
+    if message.get("video") or message.get("animation"):
+        return "upload_video"
+    if message.get("document"):
+        return "upload_document"
+    if message.get("audio") or message.get("voice"):
+        return "upload_voice"
+    if message.get("video_note"):
+        return "upload_video_note"
+    if message.get("sticker"):
+        return "choose_sticker"
+    return "typing"
+
+
+def register_user_id(user_id):
+    """Keep only the Telegram user ID and its one-year TTL expiry."""
+    if users_collection is None or not user_id:
+        return False
+    try:
+        users_collection.update_one(
+            {"_id": int(user_id)},
+            {"$set": {"expires_at": datetime.utcnow() + timedelta(days=365)}},
+            upsert=True,
+        )
+        return True
+    except Exception:
+        log.exception("Could not register user ID")
+        return False
+
+
+def _broadcast_message(source_chat_id, source_message_id, action_chat_id, source_message):
+    """Copy the original Telegram message; do not persist broadcast content."""
+    if users_collection is None:
+        return {"delivered": 0, "failed": 0, "total": 0, "error": "MongoDB is unavailable"}
+    send_chat_action(action_chat_id, _action_for_message(source_message))
+    delivered = failed = 0
+    total = users_collection.count_documents({})
+    for record in users_collection.find({}, {"_id": 1}):
+        destination_id = record.get("_id")
+        if not destination_id:
+            continue
+        payload = {"chat_id": int(destination_id), "from_chat_id": int(source_chat_id), "message_id": int(source_message_id)}
+        result = tg("copyMessage", payload, timeout=35)
+        if result.get("ok"):
+            delivered += 1
+            continue
+        retry_after = (result.get("parameters") or {}).get("retry_after")
+        if retry_after:
+            # Respect Telegram's explicit flood-control delay; no periodic background checks.
+            time.sleep(min(int(retry_after), 60))
+            result = tg("copyMessage", payload, timeout=35)
+        if result.get("ok"):
+            delivered += 1
+        else:
+            failed += 1
+            log.warning("Broadcast copy failed for user_id=%s: %s", destination_id, result.get("description"))
+    return {"delivered": delivered, "failed": failed, "total": total}
 
 
 def _db_get(key):
@@ -544,17 +617,21 @@ def handle_admin_message(message):
     text = str(message.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
     if command == "/start":
+        send_chat_action(chat_id, "typing")
+        register_user_id(user_id)
         _send_saved_start(chat_id, user)
         _stat_inc("starts")
         return
     if not is_global_admin(user_id):
         return
     if command == "/setstart":
+        send_chat_action(chat_id, "typing")
         with startmessage_lock:
             startmessage_pending.add(user_id)
         send_text(chat_id, "✦ Set Start Message\n\nSend a text or media message for /start. Formatting, media and available inline buttons will be saved.\n\nVariables (tap to copy):\n• <code>{mention}</code> — clickable user mention\n• <code>{bot_mention}</code> — bot name with its Telegram link\n\nSend /default to restore the built-in default /start message.\nSend /cancel to cancel.", parse_mode="HTML")
         return
     if command == "/default":
+        send_chat_action(chat_id, "typing")
         with startmessage_lock:
             startmessage_pending.discard(user_id)
         if not mongo_ready:
@@ -568,26 +645,45 @@ def handle_admin_message(message):
             send_text(chat_id, "❌ Could not restore the default. Please check MongoDB.")
         return
     if command == "/stats":
+        send_chat_action(chat_id, "typing")
         stats = mongo_db.stats.find_one({"_id": "global"}) if mongo_ready else {}
         uptime = max(0, int(time.time() - started_at))
         hours, rem = divmod(uptime, 3600)
         mins = rem // 60
-        lines = ["✦ <b>JOINBOT LIVE STATS</b>", "", f"🗄️ Database: {'🟢 Connected' if mongo_ready else '🔴 Not configured'}", f"📥 Join requests: <b>{(stats or {}).get('requests', 0)}</b>", f"✅ Approved: <b>{(stats or {}).get('approved', 0)}</b>", f"❌ Failed approvals: <b>{(stats or {}).get('failed', 0)}</b>", f"✉️ /start uses: <b>{(stats or {}).get('starts', 0)}</b>", f"⏱ Uptime: <b>{hours}h {mins}m</b>"]
+        user_count = users_collection.count_documents({}) if users_collection is not None else 0
+        lines = [
+            "✦ <b><i>JOINBOT • LIVE STATISTICS</i></b>",
+            "",
+            f"🗄️ <i>Database</i>  <b>{'🟢 Connected' if mongo_ready else '🔴 Unavailable'}</b>",
+            f"👥 <i>Registered users</i>  <b>{user_count:,}</b>",
+            "",
+            f"📥 <i>Join requests</i>  <b>{(stats or {}).get('requests', 0):,}</b>",
+            f"✅ <i>Successfully approved</i>  <b>{(stats or {}).get('approved', 0):,}</b>",
+            f"⚠️ <i>Failed approvals</i>  <b>{(stats or {}).get('failed', 0):,}</b>",
+            f"✉️ <i>Start commands</i>  <b>{(stats or {}).get('starts', 0):,}</b>",
+            "",
+            f"⏱ <i>Process uptime</i>  <b>{hours}h {mins}m</b>",
+            "<i>User IDs expire automatically after one year.</i>",
+        ]
         send_text(chat_id, "\n".join(lines), parse_mode="HTML")
         return
     if command == "/joinmessage":
+        send_chat_action(chat_id, "typing")
         with joinmessage_lock:
             joinmessage_pending.add(user_id)
         send_text(chat_id, "✦ Set Join Message\n\nSend a text or media message to deliver after approval. Formatting, media and available inline buttons will be saved.\n\nVariables (tap to copy):\n• <code>{mention}</code> — clickable user mention\n• <code>{chat}</code> — destination chat name\n• <code>{bot_mention}</code> — bot name with its Telegram link\n\nSend /empty to remove the saved join message.\nSend <code>/cancel</code> to cancel.", parse_mode="HTML")
         return
     if command == "/cancel":
+        send_chat_action(chat_id, "typing")
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         with startmessage_lock:
             startmessage_pending.discard(user_id)
+        broadcast_pending.discard(user_id)
         send_text(chat_id, "Cancelled. No changes were made.")
         return
     if command == "/empty":
+        send_chat_action(chat_id, "typing")
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         if clear_join_message():
@@ -595,9 +691,27 @@ def handle_admin_message(message):
         else:
             send_text(chat_id, "Could not disable it. Check that MONGODB_URI is configured and MongoDB is reachable.")
         return
+    if command == "/broadcast":
+        broadcast_pending.add(user_id)
+        send_text(chat_id, "<b>Broadcast mode</b>\n\nSend the message you want to broadcast. It will be copied directly to every registered user, preserving Telegram formatting, media, GIFs and inline buttons. The message content will not be stored.\n\nSend /cancel to stop.", parse_mode="HTML")
+        return
+
+    if user_id in broadcast_pending:
+        broadcast_pending.discard(user_id)
+        if message.get("message_id") and not message.get("from", {}).get("is_bot"):
+            result = _broadcast_message(chat_id, message["message_id"], chat_id, message)
+            if result.get("error"):
+                send_text(chat_id, "❌ Broadcast could not start: " + result["error"])
+            else:
+                send_text(chat_id, "<b>Broadcast completed</b>\n\n<i>Delivered:</i> <b>{:,}</b>\n<i>Failed:</i> <b>{:,}</b>\n<i>Total registered:</i> <b>{:,}</b>".format(result["delivered"], result["failed"], result["total"]), parse_mode="HTML")
+        else:
+            send_text(chat_id, "Please send a normal Telegram message to broadcast, or use /cancel.")
+        return
+
     with startmessage_lock:
         start_pending = user_id in startmessage_pending
     if start_pending:
+        send_chat_action(chat_id, _action_for_message(message))
         if not mongo_ready:
             send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI in this JoinBot Render service.")
             return
@@ -619,6 +733,7 @@ def handle_admin_message(message):
         pending = user_id in joinmessage_pending
     if not pending:
         return
+    send_chat_action(chat_id, _action_for_message(message))
     if not mongo_ready:
         send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI in this JoinBot Render service.")
         return
@@ -816,6 +931,7 @@ def configure_bot_commands():
         {"command": "joinmessage", "description": "Set the message sent after approval"},
         {"command": "empty", "description": "Disable the saved join message"},
         {"command": "stats", "description": "View bot statistics and uptime"},
+        {"command": "broadcast", "description": "Copy a message to all registered users"},
         {"command": "cancel", "description": "Cancel an active message setup"},
     ]
 
