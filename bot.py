@@ -678,13 +678,11 @@ def handle_admin_message(message):
     if not is_global_admin(user_id):
         return
     if command == "/setstart":
-        send_chat_action(chat_id, "typing")
         with startmessage_lock:
             startmessage_pending.add(user_id)
         send_text(chat_id, "✦ Set Start Message\n\nSend a text or media message for /start. Formatting, media and available inline buttons will be saved.\n\nVariables (tap to copy):\n• <code>{mention}</code> — clickable user mention\n• <code>{bot_mention}</code> — bot name with its Telegram link\n\nSend /default to restore the built-in default /start message.\nSend /cancel to cancel.", parse_mode="HTML")
         return
     if command == "/default":
-        send_chat_action(chat_id, "typing")
         with startmessage_lock:
             startmessage_pending.discard(user_id)
         if not mongo_ready:
@@ -698,7 +696,6 @@ def handle_admin_message(message):
             send_text(chat_id, "❌ Could not restore the default. Please check MongoDB.")
         return
     if command == "/stats":
-        send_chat_action(chat_id, "typing")
         stats = mongo_db.stats.find_one({"_id": "global"}) if mongo_ready else {}
         uptime = max(0, int(time.time() - started_at))
         hours, rem = divmod(uptime, 3600)
@@ -721,13 +718,11 @@ def handle_admin_message(message):
         send_text(chat_id, "\n".join(lines), parse_mode="HTML")
         return
     if command == "/joinmessage":
-        send_chat_action(chat_id, "typing")
         with joinmessage_lock:
             joinmessage_pending.add(user_id)
         send_text(chat_id, "✦ Set Join Message\n\nSend a text or media message to deliver after approval. Formatting, media and available inline buttons will be saved.\n\nVariables (tap to copy):\n• <code>{mention}</code> — clickable user mention\n• <code>{chat}</code> — destination chat name\n• <code>{bot_mention}</code> — bot name with its Telegram link\n\nSend /empty to remove the saved join message.\nSend <code>/cancel</code> to cancel.", parse_mode="HTML")
         return
     if command == "/cancel":
-        send_chat_action(chat_id, "typing")
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         with startmessage_lock:
@@ -736,7 +731,6 @@ def handle_admin_message(message):
         send_text(chat_id, "Cancelled. No changes were made.")
         return
     if command == "/empty":
-        send_chat_action(chat_id, "typing")
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         if clear_join_message():
