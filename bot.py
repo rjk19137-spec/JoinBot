@@ -2,6 +2,7 @@ import os
 import time
 import threading
 import logging
+from contextlib import contextmanager
 import mimetypes
 import uuid
 from datetime import datetime, timedelta
@@ -73,23 +74,59 @@ except Exception:
 def tg(method, payload=None, timeout=35):
     if not BOT_TOKEN:
         return {"ok": False, "description": "BOT_TOKEN is not configured"}
+    started = time.monotonic()
     try:
         response = http.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
             json=payload or {},
             timeout=timeout,
         )
-        return response.json()
+        result = response.json()
+        elapsed = time.monotonic() - started
+        if method != "getUpdates" and elapsed >= 2.5:
+            log.warning("Slow Telegram API call: method=%s elapsed=%.2fs ok=%s", method, elapsed, result.get("ok"))
+        if not result.get("ok"):
+            log.warning("Telegram API rejected method=%s elapsed=%.2fs: %s", method, elapsed, result.get("description"))
+        return result
     except Exception as exc:
-        log.exception("Telegram API error for %s: %s", method, exc)
+        log.exception("Telegram API error for %s after %.2fs: %s", method, time.monotonic() - started, exc)
         return {"ok": False, "description": str(exc)}
 
 
 def send_chat_action(chat_id, action="typing"):
-    """Show Telegram's native temporary action in the admin's private chat."""
+    """Show Telegram's native temporary action in a private chat."""
     if chat_id:
         return tg("sendChatAction", {"chat_id": int(chat_id), "action": action}, timeout=8)
     return {"ok": False, "description": "Missing chat ID"}
+
+
+@contextmanager
+def chat_action_status(chat_id, action="typing"):
+    """Keep the native Telegram action alive until message processing finishes."""
+    if not chat_id:
+        yield
+        return
+    stop_event = threading.Event()
+    # Send immediately, before any database or message work begins.
+    send_chat_action(chat_id, action)
+
+    def refresh_action():
+        while not stop_event.wait(4.0):
+            if stop_event.is_set():
+                break
+            send_chat_action(chat_id, action)
+
+    refresher = threading.Thread(
+        target=refresh_action,
+        daemon=True,
+        name=f"chat-action-{chat_id}",
+    )
+    refresher.start()
+    try:
+        yield
+    finally:
+        stop_event.set()
+        refresher.join(timeout=1.0)
 
 
 def _action_for_message(message):
@@ -128,7 +165,6 @@ def _broadcast_message(source_chat_id, source_message_id, action_chat_id, source
     """Copy the original Telegram message; do not persist broadcast content."""
     if users_collection is None:
         return {"delivered": 0, "failed": 0, "total": 0, "error": "MongoDB is unavailable"}
-    send_chat_action(action_chat_id, _action_for_message(source_message))
     delivered = failed = 0
     total = users_collection.count_documents({})
     for record in users_collection.find({}, {"_id": 1}):
@@ -617,9 +653,8 @@ def handle_admin_message(message):
     text = str(message.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
     if command == "/start":
-        send_chat_action(chat_id, "typing")
-        register_user_id(user_id)
         _send_saved_start(chat_id, user)
+        register_user_id(user_id)
         _stat_inc("starts")
         return
     if not is_global_admin(user_id):
@@ -711,7 +746,6 @@ def handle_admin_message(message):
     with startmessage_lock:
         start_pending = user_id in startmessage_pending
     if start_pending:
-        send_chat_action(chat_id, _action_for_message(message))
         if not mongo_ready:
             send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI in this JoinBot Render service.")
             return
@@ -811,7 +845,31 @@ def process_update(update):
     if update.get("chat_join_request") is not None:
         handle_join_request(update)
     elif update.get("message"):
-        handle_admin_message(update["message"])
+        message = update["message"]
+        chat = message.get("chat") or {}
+        user = message.get("from") or {}
+        user_id = int(user.get("id") or 0)
+        chat_id = int(chat.get("id") or 0)
+        text = str(message.get("text") or "").strip()
+        command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
+        pending_admin_message = (
+            user_id in startmessage_pending
+            or user_id in joinmessage_pending
+            or user_id in broadcast_pending
+        )
+        responds_to_message = (
+            chat.get("type") == "private"
+            and (command == "/start" or (is_global_admin(user_id) and (
+                command in {"/setstart", "/default", "/stats", "/joinmessage", "/cancel", "/empty", "/broadcast"}
+                or pending_admin_message
+            )))
+        )
+        if responds_to_message:
+            # Keep Telegram's native action visible throughout actual processing.
+            with chat_action_status(chat_id, _action_for_message(message)):
+                handle_admin_message(message)
+        else:
+            handle_admin_message(message)
 
 
 def _acquire_poller_lease():
