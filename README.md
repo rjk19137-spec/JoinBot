@@ -36,7 +36,7 @@ Text variables are rendered as HTML so standard Telegram bold, italic, links and
 ## Behaviour
 
 - Automatically approves join requests where the bot has administrator status and the required permissions.
-- Automatically approves join requests; no reports-channel feature is used.
+- Automatically approves join requests where the bot has the required administrator permissions.
 - Stores message configuration and persistent activity counters in MongoDB.
 - Stores only registered users' Telegram IDs, with automatic one-year expiry using a MongoDB TTL index.
 - Broadcast messages are copied directly from the admin's chat and are never saved by the bot.
