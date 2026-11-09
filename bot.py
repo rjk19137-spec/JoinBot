@@ -53,7 +53,13 @@ mongo_ready = False
 users_collection = None
 try:
     if MONGODB_URI:
-        mongo_client = MongoClient(MONGODB_URI, serverSelectionTimeoutMS=5000)
+        mongo_client = MongoClient(
+            MONGODB_URI,
+            serverSelectionTimeoutMS=5000,
+            connectTimeoutMS=5000,
+            socketTimeoutMS=8000,
+            waitQueueTimeoutMS=5000,
+        )
         mongo_client.admin.command("ping")
         try:
             mongo_db = mongo_client.get_default_database()
@@ -159,6 +165,12 @@ def register_user_id(user_id):
     except Exception:
         log.exception("Could not register user ID")
         return False
+
+
+def _record_start_activity(user_id):
+    """Persist registration and counters after the welcome reply is sent."""
+    register_user_id(user_id)
+    _stat_inc("starts")
 
 
 def _broadcast_message(source_chat_id, source_message_id, action_chat_id, source_message):
@@ -654,8 +666,14 @@ def handle_admin_message(message):
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
     if command == "/start":
         _send_saved_start(chat_id, user)
-        register_user_id(user_id)
-        _stat_inc("starts")
+        # Persistence and counters must not keep the action indicator running
+        # after the welcome message has already been delivered.
+        threading.Thread(
+            target=_record_start_activity,
+            args=(user_id,),
+            daemon=True,
+            name=f"start-record-{user_id}",
+        ).start()
         return
     if not is_global_admin(user_id):
         return
