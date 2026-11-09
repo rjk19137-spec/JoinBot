@@ -963,10 +963,18 @@ def poll_loop():
                 continue
             for update in result.get("result") or []:
                 offset = max(offset, int(update.get("update_id") or 0) + 1)
+                processing_started = time.monotonic()
                 try:
                     process_update(update)
                 except Exception:
                     log.exception("Update processing failed: update_id=%s", update.get("update_id"))
+                finally:
+                    processing_elapsed = time.monotonic() - processing_started
+                    if processing_elapsed >= 1.0:
+                        log.warning(
+                            "Slow update processing: update_id=%s elapsed=%.2fs",
+                            update.get("update_id"), processing_elapsed,
+                        )
         except Exception:
             log.exception("Polling loop error")
             time.sleep(3)
