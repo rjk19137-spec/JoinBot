@@ -33,6 +33,22 @@ For `/joinmessage`:
 
 Text variables are rendered as HTML so standard Telegram bold, italic, links and formatting can be used. Rich media messages without variables are copied from the saved source message to preserve Telegram formatting and inline buttons. The original admin source message must remain available in that private chat for Telegram to copy it later.
 
+## Default /start image
+
+The built-in welcome image is loaded from `assets/default_start.jpg`.
+
+To change it:
+1. Prepare your new image as a JPEG file.
+2. Replace `assets/default_start.jpg` with your image, keeping the exact filename and folder path.
+3. Commit the replacement to the `main` branch.
+4. Render will auto-deploy the new commit; after deployment, send `/start` to test it.
+
+The root-level `default_start.jpg` is not used by the current /start handler. The active image path is `assets/default_start.jpg`. You can also use `/setstart` to save a custom Telegram text or media welcome message without editing the repository.
+
+## Telegram action status
+
+For private replies, the bot sends the matching native Telegram action immediately and refreshes it every four seconds while processing is in progress. Telegram clears the action when the reply is delivered. Slow Telegram API calls and update-processing delays are logged for diagnosis.
+
 ## Behaviour
 
 - Automatically approves join requests where the bot has administrator status and the required permissions.
