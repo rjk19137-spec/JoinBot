@@ -823,33 +823,81 @@ def _send_personalized_join_message(saved, user, chat, user_chat_id):
     return result
 
 
+def _finish_join_request(join, user, chat, user_chat_id, approved=True):
+    """Record request statistics and deliver the optional welcome message off the polling path."""
+    _stat_inc("requests")
+    if not approved:
+        _stat_inc("failed")
+        return
+    _stat_inc("approved")
+    saved = get_join_message()
+    if saved and user_chat_id:
+        _send_personalized_join_message(saved, user, chat, user_chat_id)
+
+
 def handle_join_request(update):
     join = update.get("chat_join_request") or {}
     chat = join.get("chat") or {}
     user = join.get("from") or {}
     chat_id = int(chat.get("id") or 0)
     user_id = int(user.get("id") or 0)
+    user_chat_id = int(join.get("user_chat_id") or 0)
+    chat_title = str(chat.get("title") or chat.get("username") or chat_id)
+    chat_type = str(chat.get("type") or "unknown")
     if not chat_id or not user_id:
-        return
-    _stat_inc("requests")
-    # Every incoming join request is handled automatically; no /on or /off.
-    approved = tg("approveChatJoinRequest", {"chat_id": chat_id, "user_id": user_id})
-    if not approved.get("ok"):
-        desc = str(approved.get("description") or "").lower()
-        if "already" in desc and ("approve" in desc or "request" in desc):
-            log.info("Request already processed for chat=%s user=%s", chat_id, user_id)
-            return
-        _stat_inc("failed")
-        log.error("Could not approve request chat=%s user=%s: %s", chat_id, user_id, approved)
+        log.error("Received malformed chat_join_request: %s", update)
         return
 
-    _stat_inc("approved")
-    saved = get_join_message()
-    # Telegram's user_chat_id from a join request can be used to contact the user
-    # for up to five minutes, even if they have not started the bot.
-    user_chat_id = int(join.get("user_chat_id") or 0)
-    if saved and user_chat_id:
-        _send_personalized_join_message(saved, user, chat, user_chat_id)
+    log.info(
+        "Join request received: chat=%s title=%r type=%s user=%s",
+        chat_id, chat_title, chat_type, user_id,
+    )
+
+    # Approve immediately. Do not let MongoDB counters or optional welcome
+    # messages delay this chat or any other chat's pending join requests.
+    approved = tg(
+        "approveChatJoinRequest",
+        {"chat_id": chat_id, "user_id": user_id},
+        timeout=15,
+    )
+    if not approved.get("ok"):
+        desc = str(approved.get("description") or "Unknown Telegram API error")
+        lowered = desc.lower()
+        if "already" in lowered and any(word in lowered for word in ("approve", "request", "participant", "member")):
+            log.info(
+                "Join request already resolved: chat=%s title=%r user=%s detail=%s",
+                chat_id, chat_title, user_id, desc,
+            )
+            threading.Thread(
+                target=_finish_join_request,
+                args=(join, user, chat, user_chat_id, True),
+                daemon=True,
+            ).start()
+            return
+
+        log.error(
+            "JOIN APPROVAL FAILED: chat=%s title=%r type=%s user=%s "
+            "telegram_error=%r. Check that the bot is an administrator in this chat "
+            "with the 'Invite Users' / 'Add Members' permission, and that the request is still pending.",
+            chat_id, chat_title, chat_type, user_id, desc,
+        )
+        threading.Thread(
+            target=_finish_join_request,
+            args=(join, user, chat, user_chat_id, False),
+            daemon=True,
+        ).start()
+        return
+
+    log.info(
+        "JOIN REQUEST APPROVED: chat=%s title=%r type=%s user=%s",
+        chat_id, chat_title, chat_type, user_id,
+    )
+    threading.Thread(
+        target=_finish_join_request,
+        args=(join, user, chat, user_chat_id, True),
+        daemon=True,
+        name=f"join-followup-{chat_id}-{user_id}",
+    ).start()
 
 
 
