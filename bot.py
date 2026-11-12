@@ -776,14 +776,20 @@ def _with_about_button(reply_markup):
     return markup
 
 
-def _about_page_keyboard(reply_markup):
-    """Switch only the first About button to Back; leave all other buttons untouched."""
-    markup = _with_about_button(reply_markup)
-    markup["inline_keyboard"][0] = [{
-        "text": "ʙᴀᴄᴋ",
-        "callback_data": "about:back"
-    }]
-    return markup
+def _about_page_keyboard():
+    """Show only the Back button while the About page is open."""
+    return {
+        "inline_keyboard": [[{
+            "text": "ʙᴀᴄᴋ",
+            "callback_data": "about:back"
+        }]]
+    }
+
+
+def _start_keyboard_for_edit():
+    """Rebuild the original Start keyboard from its saved template (read-only)."""
+    doc = _db_get("start_message")
+    return _with_about_button(doc.get("reply_markup") if doc else None)
 
 
 def _start_content_for_edit(user):
@@ -810,7 +816,7 @@ def _edit_start_message_to_about(message, user):
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
     content_field, _, _, _ = _start_content_for_edit(user)
-    keyboard = _about_page_keyboard(message.get("reply_markup"))
+    keyboard = _about_page_keyboard()
     if content_field == "text":
         return tg("editMessageText", {
             "chat_id": chat_id,
@@ -834,7 +840,7 @@ def _edit_start_message_back(message, user):
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
     content_field, original_text, entities, parse_mode = _start_content_for_edit(user)
-    keyboard = _with_about_button(message.get("reply_markup"))
+    keyboard = _start_keyboard_for_edit()
     if content_field == "text":
         payload = {
             "chat_id": chat_id,
