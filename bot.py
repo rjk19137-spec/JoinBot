@@ -764,15 +764,7 @@ def _with_about_button(reply_markup):
             button for button in row
             if not (
                 isinstance(button, dict)
-                and (
-                    button.get("callback_data") in {"about:open", "about:back"}
-                    or (
-                        button.get("callback_data") is None
-                        and str(button.get("text") or "").casefold() in {
-                            "about", "ᴀʙᴏᴜᴛ", "ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ"
-                        }
-                    )
-                )
+                and button.get("callback_data") in {"about:open", "about:back"}
             )
         ]
         if filtered:
