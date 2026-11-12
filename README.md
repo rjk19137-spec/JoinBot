@@ -10,8 +10,9 @@ Telegram join-request automation bot.
 
 ## Commands
 
-- `/start`: shows the default intro or the custom message set by an admin.
-- `/setstart`: configure the public start message.
+- `/start`: shows the configured welcome media, caption, and inline buttons.
+- `/help`: shows the same configured media and all `/start` inline buttons, followed by detailed help instructions without the `/start` caption.
+- `/setstart`: opens the Start Message Settings panel. From there, admins can set the `/start` message, set detailed `/help` content, preview both pages, or restore the built-in start message.
 - `/joinmessage`: save a global message/media post to send after successful join-request approval.
 - `/empty`: disable the saved join message only; it does not clear the start message.
 - `/stats`: show live counters, registered users, and service uptime.
@@ -22,9 +23,11 @@ Only user IDs configured in the Render admin variables can use administrative co
 
 ## Message variables
 
-For `/setstart`:
+For the `/start` message configured through `/setstart`:
 - `{mention}`: clickable mention of the person who used `/start`.
 - `{bot_mention}`: bot's display name linked to its Telegram bot URL.
+
+The `/help` details are configured from the same `/setstart` settings panel. The help page reuses the saved `/start` media and its complete inline keyboard, but does not display the `/start` caption. If the start message contains media, help details are sent as a separate text message so they can exceed Telegram's media-caption length limit.
 
 For `/joinmessage`:
 - `{mention}`: clickable mention of the user whose request was approved.
@@ -54,7 +57,7 @@ For private replies, the bot sends the matching native Telegram action immediate
 - Automatically approves join requests where the bot has administrator status and the required permissions.
 - Automatically approves join requests where the bot has the required administrator permissions.
 - Stores message configuration and persistent activity counters in MongoDB.
-- Stores only registered users' Telegram IDs, with automatic one-year expiry using a MongoDB TTL index.
+- Stores registered users' Telegram IDs in one `users` document as a comma-separated string in the `id` field.
 - Broadcast messages are copied directly from the admin's chat and are never saved by the bot.
 - `/stats` counts requests, successful approvals, failed approvals, start-message uses, and current process uptime.
 - Run exactly one polling instance with the bot token.
