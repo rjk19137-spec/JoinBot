@@ -10,15 +10,20 @@ Telegram join-request automation bot.
 
 ## Commands
 
+**Available to everyone**
 - `/start`: shows the configured welcome media, caption, and inline buttons.
-- `/setstart`: opens the Start Post Settings panel. Admins can set or preview the `/start` post, or restore the built-in default.
-- `/joinmessage`: save a global message/media post to send after successful join-request approval.
-- `/empty`: disable the saved join message only; it does not clear the start message.
-- `/stats`: show live counters, registered users, and service uptime.
-- `/broadcast`: copy the next message you send to all registered users, preserving Telegram formatting, media, GIFs, and inline buttons. Broadcast content is not stored.
-- `/cancel`: cancel an active message setup.
+- `/help`: shows the same Start media and inline buttons, followed by a detailed guide for members and channel/group owners. The Help guide replaces the Start caption; it does not simply repeat it.
 
-Only user IDs configured in the Render admin variables can use administrative commands. Anyone can use `/start`.
+**Owner commands**
+- `/setstart`: opens the Start Message Settings panel. Owners can set or preview the Start post, preview the Help page, restore the built-in Start post, and open Join Message settings.
+- `/default`: restores the built-in Start post.
+- `/joinmessage`: opens Join Message settings to set, preview, or remove the post sent after successful join-request approval.
+- `/empty`: removes the saved Join Message only; it does not clear the Start post.
+- `/stats`: shows live counters, registered users, and service uptime.
+- `/broadcast`: copies the next message to all registered users, preserving Telegram formatting, media, GIFs, and inline buttons. Broadcast content is not stored.
+- `/cancel`: cancels an active message setup.
+
+Only user IDs configured in the Render admin variables can use owner commands. Anyone can use `/start` and `/help`.
 
 ## Message variables
 
@@ -26,7 +31,11 @@ For the `/start` message configured through `/setstart`:
 - `{mention}`: clickable mention of the person who used `/start`.
 - `{bot_mention}`: bot's display name linked to its Telegram bot URL.
 
-Every configured Start post automatically receives a full-width `ᴀʙᴏᴜᴛ` button in the first inline-keyboard row. All buttons from the configured post remain in the rows below it. The About page contains the built-in bot overview and usage instructions.
+Every configured Start post automatically receives a dedicated `ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ` button in the first inline-keyboard row. All buttons from the configured post remain in the rows below it. Telegram does not provide a fixed-width setting for inline buttons.
+
+The `/help` page reuses the exact Start media and its complete inline keyboard, including the About button and every configured URL/callback button. Its detailed guide is sent separately from the media when necessary, so Telegram's media-caption length limit does not cut off the Help content. For a text-only Start post, the Help guide replaces the Start text while retaining the same keyboard.
+
+The `/setstart` panel includes Start setup, Start preview, Help preview, default restore, and a shortcut to Join Message settings. The `/joinmessage` panel supports setting, previewing, and removing the post sent after successful approval.
 
 For `/joinmessage`:
 - `{mention}`: clickable mention of the user whose request was approved.
