@@ -2,6 +2,7 @@ import os
 import time
 import threading
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import mimetypes
 import uuid
@@ -38,7 +39,6 @@ poller_started = False
 poller_lock = threading.Lock()
 joinmessage_pending = set()
 startmessage_pending = set()
-helpmessage_pending = set()
 broadcast_pending = set()
 joinmessage_lock = threading.Lock()
 startmessage_lock = threading.Lock()
@@ -708,25 +708,56 @@ def _message_metadata(message):
 def _start_settings_keyboard():
     return {
         "inline_keyboard": [
-            [{"text": "Set Start Message", "callback_data": "startcfg:set_start"}],
-            [{"text": "Set Help Details", "callback_data": "startcfg:set_help"}],
-            [{"text": "Preview /start", "callback_data": "startcfg:preview_start"},
-             {"text": "Preview /help", "callback_data": "startcfg:preview_help"}],
+            [{"text": "Set Start Post", "callback_data": "startcfg:set_start"}],
+            [{"text": "Preview Start Post", "callback_data": "startcfg:preview_start"}],
             [{"text": "Restore Default Start", "callback_data": "startcfg:reset"}],
         ]
     }
 
 
-DEFAULT_HELP = (
-    "HOW TO USE JOINBOT\n\n"
-    "1. Add the bot to your channel or group.\n"
-    "2. Promote it to administrator.\n"
-    "3. Grant the Invite Users / Add Members permission.\n"
-    "4. Enable join requests in your chat.\n\n"
-    "When someone submits a join request, JoinBot will approve it automatically. "
-    "The bot must remain an administrator with the required permission.\n\n"
-    "NEED HELP? Contact the bot administrator."
+DEFAULT_ABOUT = (
+    "<i>✦ <b>ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ</b> ✦\\n\\n"
+    "JoinBot helps channel and group owners manage incoming join requests automatically. "
+    "It is designed to make joining easier for members and reduce manual work for administrators.\\n\\n"
+    "<b>HOW TO USE</b>\\n"
+    "1. Add JoinBot to your channel or group.\\n"
+    "2. Promote it to administrator.\\n"
+    "3. Give it the <b>Invite Users / Add Members</b> permission.\\n"
+    "4. Turn on <b>join requests</b> in your channel or group.\\n\\n"
+    "<b>FOR MEMBERS</b>\\n"
+    "Open the channel or group invite link and submit a join request. "
+    "JoinBot will approve the request automatically when it has the required access.\\n\\n"
+    "<b>PLEASE NOTE</b>\\n"
+    "The bot must remain an administrator with the required permission. "
+    "If a request is not approved, contact the channel or group administrator.\\n\\n"
+    "✦ <b>Simple joining. Less manual work.</b></i>"
 )
+
+
+def _with_about_button(reply_markup):
+    """Place one full-width About button first and preserve all other buttons below."""
+    markup = dict(reply_markup or {})
+    rows = [list(row) for row in (markup.get("inline_keyboard") or []) if isinstance(row, list)]
+    remaining = []
+    for row in rows:
+        filtered = [
+            button for button in row
+            if not (
+                isinstance(button, dict)
+                and (
+                    button.get("callback_data") == "about:open"
+                    or str(button.get("text") or "").casefold() in {"about", "ᴀʙᴏᴜᴛ"}
+                )
+            )
+        ]
+        if filtered:
+            remaining.append(filtered)
+    markup["inline_keyboard"] = [[{"text": "ᴀʙᴏᴜᴛ", "callback_data": "about:open"}], *remaining]
+    return markup
+
+
+def _send_about(chat_id):
+    return send_text(chat_id, DEFAULT_ABOUT, parse_mode="HTML", disable_web_page_preview=True)
 
 
 def _send_saved_start(chat_id, user):
@@ -734,7 +765,9 @@ def _send_saved_start(chat_id, user):
     # Only the built-in default includes the bundled welcome image.
     doc = _db_get("start_message")
     if doc and doc.get("content_type"):
-        return _copy_saved_message(doc, chat_id, user)
+        configured = dict(doc)
+        configured["reply_markup"] = _with_about_button(doc.get("reply_markup"))
+        return _copy_saved_message(configured, chat_id, user)
 
     text = _replace_vars_html(DEFAULT_START, user)
     image_path = os.path.join(os.path.dirname(__file__), "assets", "default_start.jpg")
@@ -747,6 +780,7 @@ def _send_saved_start(chat_id, user):
                         "chat_id": str(int(chat_id)),
                         "caption": text,
                         "parse_mode": "HTML",
+                        "reply_markup": __import__("json").dumps(_with_about_button(None)),
                     },
                     files={"photo": ("default_start.jpg", photo, "image/jpeg")},
                     timeout=25,
@@ -758,53 +792,6 @@ def _send_saved_start(chat_id, user):
         except Exception:
             log.exception("Default /start photo send failed; falling back to text")
     return send_text(chat_id, text, parse_mode="HTML", disable_web_page_preview=True)
-
-
-def _send_saved_help(chat_id, user):
-    """Reuse the configured start media and buttons, without the /start caption."""
-    doc = _db_get("start_message")
-    help_doc = _db_get("help_message") or {}
-    help_text = str(help_doc.get("text") or DEFAULT_HELP)
-    if doc and doc.get("content_type"):
-        if doc.get("content_type") == "text":
-            markup = doc.get("reply_markup")
-            rendered, entities = _replace_vars_with_entities(help_text, help_doc.get("entities"), user)
-            payload = {"chat_id": int(chat_id), "text": rendered}
-            if entities:
-                payload["entities"] = entities
-            if markup:
-                payload["reply_markup"] = markup
-            return tg("sendMessage", payload)
-        media_result = _copy_saved_message(
-            {**doc, "caption": None, "caption_entities": None},
-            chat_id, user, override_text=""
-        )
-        rendered, entities = _replace_vars_with_entities(help_text, help_doc.get("entities"), user)
-        text_payload = {"chat_id": int(chat_id), "text": rendered}
-        if entities:
-            text_payload["entities"] = entities
-        text_result = tg("sendMessage", text_payload)
-        return text_result if text_result.get("ok") else media_result
-
-    image_path = os.path.join(os.path.dirname(__file__), "assets", "default_start.jpg")
-    if os.path.isfile(image_path):
-        try:
-            with open(image_path, "rb") as photo:
-                response = http.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-                    data={"chat_id": str(int(chat_id))},
-                    files={"photo": ("default_start.jpg", photo, "image/jpeg")},
-                    timeout=25,
-                )
-            if not response.json().get("ok"):
-                log.warning("Default /help image send failed: %s", response.text[:300])
-        except Exception:
-            log.exception("Could not send default /help image")
-    rendered, entities = _replace_vars_with_entities(help_text, help_doc.get("entities"), user)
-    payload = {"chat_id": int(chat_id), "text": rendered}
-    if entities:
-        payload["entities"] = entities
-    return tg("sendMessage", payload)
 
 
 def send_text(chat_id, text, **kwargs):
@@ -837,20 +824,15 @@ def handle_admin_message(message):
             name=f"start-record-{user_id}",
         ).start()
         return
-    if command == "/help":
-        _send_saved_help(chat_id, user)
-        return
     if not is_global_admin(user_id):
         return
     if command == "/setstart":
         with startmessage_lock:
             startmessage_pending.discard(user_id)
-            helpmessage_pending.discard(user_id)
         send_text(
             chat_id,
-            "<b>Start Message Settings</b>\n\n"
-            "Choose what to configure. The /help page reuses the /start media and all its inline buttons, "
-            "but displays detailed instructions instead of the /start caption.\n\n"
+            "<b>Start Post Settings</b>\n\n"
+            "Send a text or media post to set the bot's Start post. An About button will be added as the first full-width button row.\n\n"
             "Use /cancel to close an active setup.",
             parse_mode="HTML",
             reply_markup=_start_settings_keyboard(),
@@ -900,7 +882,6 @@ def handle_admin_message(message):
             joinmessage_pending.discard(user_id)
         with startmessage_lock:
             startmessage_pending.discard(user_id)
-            helpmessage_pending.discard(user_id)
         broadcast_pending.discard(user_id)
         send_text(chat_id, "Cancelled. No changes were made.")
         return
@@ -931,22 +912,6 @@ def handle_admin_message(message):
 
     with startmessage_lock:
         start_pending = user_id in startmessage_pending
-        help_pending = user_id in helpmessage_pending
-    if help_pending:
-        if not mongo_ready:
-            send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI first.")
-            return
-        if not message.get("text"):
-            send_text(chat_id, "Please send the detailed /help text as a text message. Telegram formatting is supported.")
-            return
-        help_values = {"text": message.get("text"), "entities": message.get("entities"), "saved_at": datetime.utcnow()}
-        if _replace_settings_document("help_message", help_values):
-            with startmessage_lock:
-                helpmessage_pending.discard(user_id)
-            send_text(chat_id, "✅ Detailed /help page saved.")
-        else:
-            send_text(chat_id, "❌ Could not save the /help details.")
-        return
     with startmessage_lock:
         start_pending = user_id in startmessage_pending
     if start_pending:
@@ -1101,37 +1066,28 @@ def handle_callback_query(callback):
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
     tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
+    if data == "about:open":
+        _send_about(chat_id)
+        return
     if not is_global_admin(user_id) or not data.startswith("startcfg:"):
         return
     action = data.split(":", 1)[1]
     if action == "set_start":
         with startmessage_lock:
-            helpmessage_pending.discard(user_id)
             startmessage_pending.add(user_id)
         tg("editMessageText", {
             "chat_id": chat_id, "message_id": message_id,
-            "text": "Send the complete /start message now. You can send text or media with its caption and inline URL buttons. This same media and keyboard will appear on /help.\n\nVariables: <code>{mention}</code>, <code>{bot_mention}</code>.\n\nSend /cancel to stop.",
-            "parse_mode": "HTML",
-        })
-    elif action == "set_help":
-        with startmessage_lock:
-            startmessage_pending.discard(user_id)
-            helpmessage_pending.add(user_id)
-        tg("editMessageText", {
-            "chat_id": chat_id, "message_id": message_id,
-            "text": "Send the detailed /help text now. This text appears below the shared /start media and buttons, without the /start caption. HTML formatting and {mention}, {bot_mention} variables are supported.\n\nSend /cancel to stop.",
+            "text": "Send the complete Start post now. You can send text or media with a caption and inline buttons. The bot will place a full-width ABOUT button in the first row automatically.\n\nVariables: <code>{mention}</code>, <code>{bot_mention}</code>.\n\nSend /cancel to stop.",
             "parse_mode": "HTML",
         })
     elif action == "preview_start":
         _send_saved_start(chat_id, user)
-    elif action == "preview_help":
-        _send_saved_help(chat_id, user)
     elif action == "reset":
         if mongo_ready:
             mongo_db.settings.delete_one({"_id": "start_message"})
             tg("editMessageText", {
                 "chat_id": chat_id, "message_id": message_id,
-                "text": "Built-in default /start message restored. The /help page will continue using the default media and help instructions.",
+                "text": "Built-in default Start post restored. The ABOUT button and default About page are active.",
                 "reply_markup": _start_settings_keyboard(),
             })
         else:
@@ -1154,8 +1110,7 @@ def process_update(update):
         pending_admin_message = (
             user_id in startmessage_pending
             or user_id in joinmessage_pending
-            or user_id in helpmessage_pending
-            or user_id in broadcast_pending
+                or user_id in broadcast_pending
         )
         responds_to_message = (
             chat.get("type") == "private"
@@ -1219,6 +1174,21 @@ def _renew_poller_lease():
         return False
 
 
+def _process_update_safely(update):
+    started = time.monotonic()
+    try:
+        process_update(update)
+    except Exception:
+        log.exception("Update processing failed: update_id=%s", update.get("update_id"))
+    finally:
+        elapsed = time.monotonic() - started
+        if elapsed >= 1.0:
+            log.warning("Slow update processing: update_id=%s elapsed=%.2fs", update.get("update_id"), elapsed)
+
+
+update_workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="joinbot-update")
+
+
 def poll_loop():
     global offset
     log.info("JoinBot polling loop waiting for exclusive MongoDB lease")
@@ -1251,18 +1221,7 @@ def poll_loop():
                 continue
             for update in result.get("result") or []:
                 offset = max(offset, int(update.get("update_id") or 0) + 1)
-                processing_started = time.monotonic()
-                try:
-                    process_update(update)
-                except Exception:
-                    log.exception("Update processing failed: update_id=%s", update.get("update_id"))
-                finally:
-                    processing_elapsed = time.monotonic() - processing_started
-                    if processing_elapsed >= 1.0:
-                        log.warning(
-                            "Slow update processing: update_id=%s elapsed=%.2fs",
-                            update.get("update_id"), processing_elapsed,
-                        )
+                update_workers.submit(_process_update_safely, update)
         except Exception:
             log.exception("Polling loop error")
             time.sleep(3)
@@ -1290,10 +1249,9 @@ def configure_bot_commands():
     """Publish a clean public command menu and a full admin menu in private chats."""
     public_commands = [
         {"command": "start", "description": "Start the bot / show welcome message"},
-        {"command": "help", "description": "View detailed bot instructions"},
     ]
     admin_commands = public_commands + [
-        {"command": "setstart", "description": "Open Start and Help message settings"},
+        {"command": "setstart", "description": "Open Start post settings"},
         {"command": "default", "description": "Restore the built-in /start message"},
         {"command": "joinmessage", "description": "Set the message sent after approval"},
         {"command": "empty", "description": "Disable the saved join message"},
