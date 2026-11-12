@@ -755,7 +755,7 @@ DEFAULT_ABOUT = (
 
 
 def _with_about_button(reply_markup):
-    """Place a prominent, single-row About button first and preserve all other buttons below."""
+    """Add the About control first while preserving every configured button below."""
     markup = dict(reply_markup or {})
     rows = [list(row) for row in (markup.get("inline_keyboard") or []) if isinstance(row, list)]
     remaining = []
@@ -765,17 +765,15 @@ def _with_about_button(reply_markup):
             if not (
                 isinstance(button, dict)
                 and (
-                    button.get("callback_data") == "about:open"
+                    button.get("callback_data") in {"about:open", "about:back"}
                     or str(button.get("text") or "").casefold() in {
-                        "about", "ᴀʙᴏᴜᴛ", "ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ"
+                        "about", "ᴀʙᴏᴜᴛ", "ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ", "ʙᴀᴄᴋ"
                     }
                 )
             )
         ]
         if filtered:
             remaining.append(filtered)
-    # Telegram does not expose a button-width setting; a longer plain small-caps
-    # label makes this dedicated first-row button visibly wider in supported clients.
     markup["inline_keyboard"] = [[{
         "text": "ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ",
         "callback_data": "about:open"
@@ -783,8 +781,86 @@ def _with_about_button(reply_markup):
     return markup
 
 
-def _send_about(chat_id):
-    return send_text(chat_id, DEFAULT_ABOUT, parse_mode="HTML", disable_web_page_preview=True)
+def _about_page_keyboard(reply_markup):
+    """Switch only the first About button to Back; leave all other buttons untouched."""
+    markup = _with_about_button(reply_markup)
+    markup["inline_keyboard"][0] = [{
+        "text": "ʙᴀᴄᴋ",
+        "callback_data": "about:back"
+    }]
+    return markup
+
+
+def _start_content_for_edit(user):
+    """Return the original Start text/caption and entities without persisting anything."""
+    doc = _db_get("start_message")
+    if doc and doc.get("content_type"):
+        if doc.get("content_type") == "text":
+            raw = doc.get("text") or ""
+            if any(token in raw for token in ("{mention}", "{chat}", "{bot_mention}")):
+                value, entities = _replace_vars_with_entities(raw, doc.get("entities"), user, None)
+                return "text", value, entities
+            return "text", raw, doc.get("entities")
+        raw = doc.get("caption") or ""
+        if any(token in raw for token in ("{mention}", "{chat}", "{bot_mention}")):
+            value, entities = _replace_vars_with_entities(raw, doc.get("caption_entities"), user, None)
+            return "caption", value, entities
+        return "caption", raw, doc.get("caption_entities")
+
+    return "caption", _replace_vars_html(DEFAULT_START, user), None
+
+
+def _edit_start_message_to_about(message, user):
+    """Edit the existing /start message in place; no message state is saved."""
+    chat_id = int((message.get("chat") or {}).get("id") or 0)
+    message_id = int(message.get("message_id") or 0)
+    content_field, _, _ = _start_content_for_edit(user)
+    keyboard = _about_page_keyboard(message.get("reply_markup"))
+    if content_field == "text":
+        return tg("editMessageText", {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": DEFAULT_ABOUT,
+            "parse_mode": "HTML",
+            "reply_markup": keyboard,
+            "disable_web_page_preview": True,
+        })
+    return tg("editMessageCaption", {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "caption": DEFAULT_ABOUT,
+        "parse_mode": "HTML",
+        "reply_markup": keyboard,
+    })
+
+
+def _edit_start_message_back(message, user):
+    """Restore the original Start text/caption and About button in the same message."""
+    chat_id = int((message.get("chat") or {}).get("id") or 0)
+    message_id = int(message.get("message_id") or 0)
+    content_field, original_text, entities = _start_content_for_edit(user)
+    keyboard = _with_about_button(message.get("reply_markup"))
+    if content_field == "text":
+        payload = {
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "text": original_text,
+            "reply_markup": keyboard,
+            "disable_web_page_preview": True,
+        }
+        if entities:
+            payload["entities"] = entities
+        return tg("editMessageText", payload)
+
+    payload = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "caption": original_text,
+        "reply_markup": keyboard,
+    }
+    if entities:
+        payload["caption_entities"] = entities
+    return tg("editMessageCaption", payload)
 
 
 def _send_saved_start(chat_id, user):
@@ -1202,8 +1278,13 @@ def handle_callback_query(callback):
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
     tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
-    if data == "about:open":
-        _send_about(chat_id)
+    if data in {"about:open", "about:back"}:
+        if data == "about:open":
+            result = _edit_start_message_to_about(message, user)
+        else:
+            result = _edit_start_message_back(message, user)
+        if not result or not result.get("ok"):
+            log.warning("Could not edit Start/About message in place: %s", (result or {}).get("description", "Unknown Telegram API error"))
         return
     if not is_global_admin(user_id):
         return
