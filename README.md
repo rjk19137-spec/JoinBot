@@ -58,11 +58,24 @@ The root-level `default_start.jpg` is not used by the current /start handler. Th
 
 ## Telegram action status
 
-For private replies, the bot sends the matching native Telegram action immediately and refreshes it every four seconds while processing is in progress. Telegram clears the action when the reply is delivered. Slow Telegram API calls and update-processing delays are logged for diagnosis. Incoming updates are dispatched to a bounded worker pool so a slow reply or media operation does not block the polling loop from receiving other updates.
+For private replies, the bot sends the matching native Telegram action immediately and refreshes it every four seconds while processing is in progress. Telegram clears the action when the reply is delivered. Slow Telegram API calls and update-processing delays are logged for diagnosis. Incoming updates are processed sequentially in Telegram order. The polling offset advances only after each update handler finishes, reducing duplicate/race conditions and avoiding acknowledgement of updates that have not yet been handled.
+
+## Background activity while idle
+
+When no one is using the bot, the Render service does not run broadcasts, scan chats, or repeatedly send messages. Its background work is limited to:
+
+- Keep one Telegram long-polling request open using `getUpdates` with a 25-second timeout, waiting for new messages, callbacks, and join requests.
+- Renew the MongoDB single-instance polling lease approximately every 15 seconds (the renewal happens between long-poll requests).
+- Ping MongoDB approximately every 30 seconds to detect outages and reconnect automatically if the connection drops.
+- Keep the Flask health endpoint available for Render checks.
+- Wait for new Telegram updates; no periodic chat-wide/member-wide processing is performed.
+
+## Monitoring
+
+The `/health` endpoint reports database connectivity, whether the polling loop has acquired its lease and is active, the last successful poll time, and the most recent polling error. A healthy HTTP response alone does not prove that Telegram permissions are correct in every channel or group.
 
 ## Behaviour
 
-- Automatically approves join requests where the bot has administrator status and the required permissions.
 - Automatically approves join requests where the bot has the required administrator permissions.
 - Stores message configuration and persistent activity counters in MongoDB.
 - Stores registered users' Telegram IDs in one `users` document as a comma-separated string in the `id` field.
