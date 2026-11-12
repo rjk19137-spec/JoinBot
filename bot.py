@@ -792,22 +792,21 @@ def _join_settings_keyboard():
 
 
 DEFAULT_ABOUT = (
-    "<i>✦ <b>ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ</b> ✦\n\n"
-    "JoinBot helps channel and group owners manage incoming join requests automatically. "
-    "It is designed to make joining easier for members and reduce manual work for administrators.\n\n"
-    "<b>ʜᴏᴡ ᴛᴏ ᴜsᴇ</b>\n"
-    "1. Add JoinBot to your channel or group.\n"
-    "2. Promote it to administrator.\n"
-    "3. Give it the <b>Invite Users / Add Members</b> permission.\n"
-    "4. Turn on <b>join requests</b> in your channel or group.\n\n"
-    "<b>ғᴏʀ ᴍᴇᴍʙᴇʀs</b>\n"
-    "Open the channel or group invite link and submit a join request. "
-    "JoinBot will approve the request automatically when it has the required access.\n\n"
-    "<b>ᴘʟᴇᴀsᴇ ɴᴏᴛᴇ</b>\n"
-    "The bot must remain an administrator with the required permission. "
-    "If a request is not approved, contact the channel or group administrator.\n\n"
-    "✦ <b>Simple joining. Less manual work.</b></i>"
+    "<b>✨ ᴀʙᴏᴜᴛ ᴍᴇ</b>\\n\\n"
+    "<b>✦ ɪɴғᴏʀᴍᴀᴛɪᴏɴ</b>\\n"
+    "<b>➤ ɴᴀᴍᴇ :        {bot_mention}</b>\\n"
+    "<b>➤ ᴄʀᴇᴀᴛᴏʀ :  ʏᴜᴛᴀ</b>\\n"
+    "<b>➤ ᴏᴡɴᴇʀ :      𝓚𝔂𝓸𝓴𝓸</b>\\n"
+    "<b>➤ ᴍᴀᴅᴇ ғᴏʀ : <a href=\\\"http://t.me/lexianime\\\">{anime}</a></b>\\n"
+    "<b>➤ ᴠᴇʀsɪᴏɴ :    ✧ ᴠ 0.1 ⚡</b>"
 )
+
+
+def _default_about_text():
+    """Resolve the bot profile and anime links for the built-in About page."""
+    return _replace_vars_html(DEFAULT_ABOUT, {}).replace(
+        "{anime}", '<a href="http://t.me/lexianime">Lexi Anime</a>'
+    )
 
 
 def _with_about_button(reply_markup, callback_data="about:open"):
@@ -877,7 +876,7 @@ def _edit_start_message_to_about(message, user):
         return tg("editMessageText", {
             "chat_id": chat_id,
             "message_id": message_id,
-            "text": DEFAULT_ABOUT,
+            "text": _default_about_text(),
             "parse_mode": "HTML",
             "reply_markup": keyboard,
             "disable_web_page_preview": True,
@@ -885,7 +884,7 @@ def _edit_start_message_to_about(message, user):
     return tg("editMessageCaption", {
         "chat_id": chat_id,
         "message_id": message_id,
-        "caption": DEFAULT_ABOUT,
+        "caption": _default_about_text(),
         "parse_mode": "HTML",
         "reply_markup": keyboard,
     })
