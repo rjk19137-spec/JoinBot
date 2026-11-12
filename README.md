@@ -37,6 +37,8 @@ The `/help` page reuses the exact Start media and its complete inline keyboard, 
 
 The `/setstart` panel includes Start setup, Start preview, Help preview, default restore, and a shortcut to Join Message settings. The `/joinmessage` panel supports setting, previewing, and removing the post sent after successful approval.
 
+The built-in About page displays the bot name, creator, owner, anime link, and version. The bot name links to the bot's own Telegram profile, and `Lexi Anime` links to `http://t.me/lexianime`. The About text is bold, and Telegram link previews are disabled for text messages.
+
 For `/joinmessage`:
 - `{mention}`: clickable mention of the user whose request was approved.
 - `{chat}`: destination group/channel name.
