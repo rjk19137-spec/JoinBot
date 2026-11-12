@@ -170,13 +170,9 @@ def initialize_users_registry():
                 ids.extend(part.strip() for part in raw_value.split(",") if part.strip().isdigit())
 
         unique_ids = list(dict.fromkeys(ids))
-        users_collection.replace_one(
-            {"_id": "all_users"},
-            {"_id": "all_users", "id": ", ".join(unique_ids)},
-            upsert=True,
-        )
-        users_collection.delete_many({"_id": {"$ne": "all_users"}})
-        log.info("Users registry ready: one document, id_count=%s", len(unique_ids))
+        users_collection.delete_many({})
+        users_collection.insert_one({"id": ", ".join(unique_ids)})
+        log.info("Users registry ready: one document with only the id field, id_count=%s", len(unique_ids))
         return True
     except Exception:
         log.exception("Could not initialize the single-document users registry")
@@ -193,7 +189,7 @@ def get_registered_user_ids():
     if users_collection is None:
         return []
     try:
-        record = users_collection.find_one({"_id": "all_users"}, {"id": 1})
+        record = users_collection.find_one({}, {"id": 1})
         raw_ids = str((record or {}).get("id") or "")
         return [int(part.strip()) for part in raw_ids.split(",") if part.strip().isdigit()]
     except Exception:
@@ -207,8 +203,12 @@ def register_user_id(user_id):
         return False
     try:
         numerical_id = str(int(user_id))
+        record = users_collection.find_one({}, {"id": 1})
+        if record is None:
+            users_collection.insert_one({"id": numerical_id})
+            return True
         users_collection.update_one(
-            {"_id": "all_users"},
+            {"_id": record["_id"]},
             [{
                 "$set": {
                     "id": {
@@ -217,18 +217,18 @@ def register_user_id(user_id):
                             "in": {
                                 "$cond": [
                                     {"$in": [
-                                        "$$new_id",
+                                        "$new_id",
                                         {"$cond": [
-                                            {"$eq": ["$$existing", ""]},
+                                            {"$eq": ["$existing", ""]},
                                             [],
-                                            {"$split": ["$$existing", ", "]}
+                                            {"$split": ["$existing", ", "]}
                                         ]}
                                     ]},
-                                    "$$existing",
+                                    "$existing",
                                     {"$cond": [
-                                        {"$eq": ["$$existing", ""]},
-                                        "$$new_id",
-                                        {"$concat": ["$$existing", ", ", "$$new_id"]}
+                                        {"$eq": ["$existing", ""]},
+                                        "$new_id",
+                                        {"$concat": ["$existing", ", ", "$new_id"]}
                                     ]}
                                 ]
                             }
@@ -236,7 +236,6 @@ def register_user_id(user_id):
                     }
                 }
             }],
-            upsert=True,
         )
         return True
     except Exception:
