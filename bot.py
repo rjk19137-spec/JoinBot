@@ -870,9 +870,10 @@ def _edit_start_message_to_about(message, user):
     """Edit the existing /start message in place; no message state is saved."""
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
-    content_field, _, _, _ = _start_content_for_edit(user)
+    # Detect the Telegram message type from the message itself. About content
+    # always comes from DEFAULT_ABOUT in code, never from a database record.
     keyboard = _about_page_keyboard()
-    if content_field == "text":
+    if message.get("text") is not None:
         return tg("editMessageText", {
             "chat_id": chat_id,
             "message_id": message_id,
@@ -927,10 +928,10 @@ def _edit_help_message_to_about(message):
     """Edit the existing Help media/text message without storing navigation state."""
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
-    doc = _db_get("start_message")
-    content_type = (doc or {}).get("content_type") or "photo"
+    # Do not read Start/About settings from MongoDB to render About.
+    # The incoming Telegram message tells us whether to edit text or caption.
     keyboard = _about_page_keyboard("about:back:help")
-    if content_type == "text":
+    if message.get("text") is not None:
         return tg("editMessageText", {
             "chat_id": chat_id, "message_id": message_id,
             "text": _default_about_text(), "parse_mode": "HTML",
