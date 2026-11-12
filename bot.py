@@ -792,12 +792,12 @@ def _join_settings_keyboard():
 
 
 DEFAULT_ABOUT = (
-    "<b>✨ ᴀʙᴏᴜᴛ ᴍᴇ</b>\\n\\n"
-    "<b>✦ ɪɴғᴏʀᴍᴀᴛɪᴏɴ</b>\\n"
-    "<b>➤ ɴᴀᴍᴇ :        {bot_mention}</b>\\n"
-    "<b>➤ ᴄʀᴇᴀᴛᴏʀ :  ʏᴜᴛᴀ</b>\\n"
-    "<b>➤ ᴏᴡɴᴇʀ :      𝓚𝔂𝓸𝓴𝓸</b>\\n"
-    "<b>➤ ᴍᴀᴅᴇ ғᴏʀ : <a href=\\\"http://t.me/lexianime\\\">{anime}</a></b>\\n"
+    "<b>✨ ᴀʙᴏᴜᴛ ᴍᴇ</b>\n\n"
+    "<b>✦ ɪɴғᴏʀᴍᴀᴛɪᴏɴ</b>\n"
+    "<b>➤ ɴᴀᴍᴇ :        {bot_mention}</b>\n"
+    "<b>➤ ᴄʀᴇᴀᴛᴏʀ :  ʏᴜᴛᴀ</b>\n"
+    "<b>➤ ᴏᴡɴᴇʀ :      𝓚𝔂𝓸𝓴𝓸</b>\n"
+    "<b>➤ ᴍᴀᴅᴇ ғᴏʀ : {anime}</b>\n"
     "<b>➤ ᴠᴇʀsɪᴏɴ :    ✧ ᴠ 0.1 ⚡</b>"
 )
 
@@ -933,12 +933,12 @@ def _edit_help_message_to_about(message):
     if content_type == "text":
         return tg("editMessageText", {
             "chat_id": chat_id, "message_id": message_id,
-            "text": DEFAULT_ABOUT, "parse_mode": "HTML",
+            "text": _default_about_text(), "parse_mode": "HTML",
             "reply_markup": keyboard, "disable_web_page_preview": True,
         })
     return tg("editMessageCaption", {
         "chat_id": chat_id, "message_id": message_id,
-        "caption": DEFAULT_ABOUT, "parse_mode": "HTML",
+        "caption": _default_about_text(), "parse_mode": "HTML",
         "reply_markup": keyboard,
     })
 
