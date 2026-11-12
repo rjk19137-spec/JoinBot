@@ -716,20 +716,20 @@ def _start_settings_keyboard():
 
 
 DEFAULT_ABOUT = (
-    "<i>✦ <b>ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ</b> ✦\\n\\n"
+    "<i>✦ <b>ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ</b> ✦\n\n"
     "JoinBot helps channel and group owners manage incoming join requests automatically. "
-    "It is designed to make joining easier for members and reduce manual work for administrators.\\n\\n"
-    "<b>HOW TO USE</b>\\n"
-    "1. Add JoinBot to your channel or group.\\n"
-    "2. Promote it to administrator.\\n"
-    "3. Give it the <b>Invite Users / Add Members</b> permission.\\n"
-    "4. Turn on <b>join requests</b> in your channel or group.\\n\\n"
-    "<b>FOR MEMBERS</b>\\n"
+    "It is designed to make joining easier for members and reduce manual work for administrators.\n\n"
+    "<b>HOW TO USE</b>\n"
+    "1. Add JoinBot to your channel or group.\n"
+    "2. Promote it to administrator.\n"
+    "3. Give it the <b>Invite Users / Add Members</b> permission.\n"
+    "4. Turn on <b>join requests</b> in your channel or group.\n\n"
+    "<b>FOR MEMBERS</b>\n"
     "Open the channel or group invite link and submit a join request. "
-    "JoinBot will approve the request automatically when it has the required access.\\n\\n"
-    "<b>PLEASE NOTE</b>\\n"
+    "JoinBot will approve the request automatically when it has the required access.\n\n"
+    "<b>PLEASE NOTE</b>\n"
     "The bot must remain an administrator with the required permission. "
-    "If a request is not approved, contact the channel or group administrator.\\n\\n"
+    "If a request is not approved, contact the channel or group administrator.\n\n"
     "✦ <b>Simple joining. Less manual work.</b></i>"
 )
 
@@ -791,7 +791,7 @@ def _send_saved_start(chat_id, user):
             log.error("Default /start photo send failed: %s", result.get("description"))
         except Exception:
             log.exception("Default /start photo send failed; falling back to text")
-    return send_text(chat_id, text, parse_mode="HTML", disable_web_page_preview=True)
+    return send_text(chat_id, text, parse_mode="HTML", disable_web_page_preview=True, reply_markup=_with_about_button(None))
 
 
 def send_text(chat_id, text, **kwargs):
