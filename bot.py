@@ -735,7 +735,7 @@ DEFAULT_ABOUT = (
 
 
 def _with_about_button(reply_markup):
-    """Place one full-width About button first and preserve all other buttons below."""
+    """Place a prominent, single-row About button first and preserve all other buttons below."""
     markup = dict(reply_markup or {})
     rows = [list(row) for row in (markup.get("inline_keyboard") or []) if isinstance(row, list)]
     remaining = []
@@ -746,13 +746,20 @@ def _with_about_button(reply_markup):
                 isinstance(button, dict)
                 and (
                     button.get("callback_data") == "about:open"
-                    or str(button.get("text") or "").casefold() in {"about", "ᴀʙᴏᴜᴛ"}
+                    or str(button.get("text") or "").casefold() in {
+                        "about", "ᴀʙᴏᴜᴛ", "ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ"
+                    }
                 )
             )
         ]
         if filtered:
             remaining.append(filtered)
-    markup["inline_keyboard"] = [[{"text": "ᴀʙᴏᴜᴛ", "callback_data": "about:open"}], *remaining]
+    # Telegram does not expose a button-width setting; a longer plain small-caps
+    # label makes this dedicated first-row button visibly wider in supported clients.
+    markup["inline_keyboard"] = [[{
+        "text": "ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ",
+        "callback_data": "about:open"
+    }], *remaining]
     return markup
 
 
