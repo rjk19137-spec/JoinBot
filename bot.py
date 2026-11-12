@@ -68,13 +68,16 @@ try:
         media_bucket = GridFSBucket(mongo_db, bucket_name="joinbot_media")
         mongo_ready = True
         users_collection = mongo_db.users
-        # MongoDB's TTL monitor removes expired ID-only registration records automatically.
-        users_collection.create_index("expires_at", expireAfterSeconds=0, name="user_id_expiry_ttl")
-        log.info("MongoDB connected; user ID expiry index ready")
+        log.info("MongoDB connected; initializing the single-document users registry")
     else:
         log.warning("MONGODB_URI missing; database-backed features unavailable")
 except Exception:
     log.exception("MongoDB connection failed")
+
+
+# Consolidate existing registrations before the polling thread starts.
+if users_collection is not None:
+    initialize_users_registry()
 
 
 def tg(method, payload=None, timeout=35):
@@ -151,14 +154,88 @@ def _action_for_message(message):
     return "typing"
 
 
+def initialize_users_registry():
+    """Migrate legacy per-user records into one document with one comma-separated ID string."""
+    if users_collection is None:
+        return False
+    try:
+        try:
+            users_collection.drop_index("user_id_expiry_ttl")
+        except Exception:
+            pass
+
+        ids = []
+        for record in users_collection.find({}):
+            if record.get("_id") != "all_users" and record.get("_id") is not None:
+                raw_id = str(record.get("_id")).strip()
+                if raw_id.isdigit():
+                    ids.append(raw_id)
+            raw_value = str(record.get("id") or "").strip()
+            if raw_value:
+                ids.extend(part.strip() for part in raw_value.split(",") if part.strip().isdigit())
+
+        unique_ids = list(dict.fromkeys(ids))
+        users_collection.replace_one(
+            {"_id": "all_users"},
+            {"_id": "all_users", "id": ", ".join(unique_ids)},
+            upsert=True,
+        )
+        users_collection.delete_many({"_id": {"$ne": "all_users"}})
+        log.info("Users registry ready: one document, id_count=%s", len(unique_ids))
+        return True
+    except Exception:
+        log.exception("Could not initialize the single-document users registry")
+        return False
+
+
+def get_registered_user_ids():
+    """Read numerical Telegram user IDs from the single comma-separated id field."""
+    if users_collection is None:
+        return []
+    try:
+        record = users_collection.find_one({"_id": "all_users"}, {"id": 1})
+        raw_ids = str((record or {}).get("id") or "")
+        return [int(part.strip()) for part in raw_ids.split(",") if part.strip().isdigit()]
+    except Exception:
+        log.exception("Could not read registered user IDs")
+        return []
+
+
 def register_user_id(user_id):
-    """Keep only the Telegram user ID and its one-year TTL expiry."""
+    """Append a Telegram numerical ID to the single comma-separated users.id string."""
     if users_collection is None or not user_id:
         return False
     try:
+        numerical_id = str(int(user_id))
         users_collection.update_one(
-            {"_id": int(user_id)},
-            {"$set": {"expires_at": datetime.utcnow() + timedelta(days=365)}},
+            {"_id": "all_users"},
+            [{
+                "$set": {
+                    "id": {
+                        "$let": {
+                            "vars": {"existing": {"$ifNull": ["$id", ""]}, "new_id": numerical_id},
+                            "in": {
+                                "$cond": [
+                                    {"$in": [
+                                        "$new_id",
+                                        {"$cond": [
+                                            {"$eq": ["$existing", ""]},
+                                            [],
+                                            {"$split": ["$existing", ", "]}
+                                        ]}
+                                    ]},
+                                    "$existing",
+                                    {"$cond": [
+                                        {"$eq": ["$existing", ""]},
+                                        "$new_id",
+                                        {"$concat": ["$existing", ", ", "$new_id"]}
+                                    ]}
+                                ]
+                            }
+                        }
+                    }
+                }
+            }],
             upsert=True,
         )
         return True
@@ -178,11 +255,9 @@ def _broadcast_message(source_chat_id, source_message_id, action_chat_id, source
     if users_collection is None:
         return {"delivered": 0, "failed": 0, "total": 0, "error": "MongoDB is unavailable"}
     delivered = failed = 0
-    total = users_collection.count_documents({})
-    for record in users_collection.find({}, {"_id": 1}):
-        destination_id = record.get("_id")
-        if not destination_id:
-            continue
+    user_ids = get_registered_user_ids()
+    total = len(user_ids)
+    for destination_id in user_ids:
         payload = {"chat_id": int(destination_id), "from_chat_id": int(source_chat_id), "message_id": int(source_message_id)}
         result = tg("copyMessage", payload, timeout=35)
         if result.get("ok"):
@@ -700,7 +775,7 @@ def handle_admin_message(message):
         uptime = max(0, int(time.time() - started_at))
         hours, rem = divmod(uptime, 3600)
         mins = rem // 60
-        user_count = users_collection.count_documents({}) if users_collection is not None else 0
+        user_count = len(get_registered_user_ids()) if users_collection is not None else 0
         lines = [
             "✦ <b><i>JOINBOT • LIVE STATISTICS</i></b>",
             "",
