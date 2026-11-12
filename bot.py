@@ -718,14 +718,14 @@ def _start_settings_keyboard():
 
 
 DEFAULT_HELP = (
-    "<b>How to use JoinBot</b>\n\n"
+    "HOW TO USE JOINBOT\n\n"
     "1. Add the bot to your channel or group.\n"
     "2. Promote it to administrator.\n"
-    "3. Grant the <b>Invite Users / Add Members</b> permission.\n"
+    "3. Grant the Invite Users / Add Members permission.\n"
     "4. Enable join requests in your chat.\n\n"
     "When someone submits a join request, JoinBot will approve it automatically. "
     "The bot must remain an administrator with the required permission.\n\n"
-    "<b>Need help?</b> Contact the bot administrator."
+    "NEED HELP? Contact the bot administrator."
 )
 
 
