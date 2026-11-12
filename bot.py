@@ -4,10 +4,8 @@ import threading
 import logging
 from contextlib import contextmanager
 import mimetypes
-import uuid
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-from pymongo import ReturnDocument
 
 import requests
 from bson import ObjectId
@@ -40,7 +38,6 @@ broadcast_pending = set()
 joinmessage_lock = threading.Lock()
 startmessage_lock = threading.Lock()
 started_at = time.time()
-poller_owner = f"{os.environ.get('RENDER_INSTANCE_ID', 'local')}:{uuid.uuid4().hex}"
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
 _bot_mention_cache = {"value": None, "expires_at": 0.0}
 _bot_mention_cache_lock = threading.Lock()
@@ -1503,53 +1500,6 @@ def process_update(update):
             handle_admin_message(message)
 
 
-def _acquire_poller_lease():
-    if not mongo_ready:
-        log.error("MongoDB is required for safe single-poller coordination; polling will not start")
-        return False
-    from datetime import timedelta
-    now = datetime.utcnow().replace(microsecond=0)
-    expires = now + timedelta(seconds=75)
-    try:
-        # Do not upsert with a conditional filter: MongoDB attempts an insert when
-        # another live lease exists, causing repeated E11000 duplicate-key errors.
-        lease = mongo_db.settings.find_one_and_update(
-            {"_id": "poller_lease", "$or": [{"expires_at": {"$lte": now}}, {"owner": poller_owner}]},
-            {"$set": {"owner": poller_owner, "expires_at": expires}},
-            upsert=False,
-            return_document=ReturnDocument.AFTER,
-        )
-        if lease:
-            return lease.get("owner") == poller_owner
-        # No lease document yet? Insert once. A concurrent insert is expected and safe.
-        try:
-            mongo_db.settings.insert_one({"_id": "poller_lease", "owner": poller_owner, "expires_at": expires})
-            log.info("JoinBot acquired exclusive polling lease")
-            return True
-        except Exception as insert_exc:
-            if getattr(insert_exc, "code", None) == 11000:
-                return False
-            raise
-    except Exception:
-        log.exception("Could not acquire poller lease")
-        return False
-
-
-def _renew_poller_lease():
-    if not mongo_ready:
-        return False
-    try:
-        from datetime import timedelta
-        result = mongo_db.settings.update_one(
-            {"_id": "poller_lease", "owner": poller_owner},
-            {"$set": {"expires_at": datetime.utcnow() + timedelta(seconds=75)}},
-        )
-        return result.modified_count == 1 or result.matched_count == 1
-    except Exception:
-        log.exception("Could not renew poller lease")
-        return False
-
-
 def _process_update_safely(update):
     started = time.monotonic()
     try:
@@ -1567,23 +1517,13 @@ poller_state = {"alive": False, "last_success": None, "last_error": None}
 
 def poll_loop():
     global offset
-    log.info("JoinBot polling loop waiting for exclusive MongoDB lease")
-    while not _acquire_poller_lease():
-        time.sleep(5)
+    log.info("JoinBot polling loop starting (single Render service; no MongoDB polling lease)")
     poller_state["alive"] = True
-    log.info("JoinBot acquired exclusive polling lease")
     webhook = tg("deleteWebhook", {"drop_pending_updates": False})
     if not webhook.get("ok"):
         log.warning("Could not clear existing webhook before polling: %s", webhook)
-    last_renewal = 0.0
     while True:
         try:
-            if time.monotonic() - last_renewal >= 15:
-                if not _renew_poller_lease():
-                    log.error("Lost polling lease; stopping this poller")
-                    poller_state["alive"] = False
-                    return
-                last_renewal = time.monotonic()
             result = tg("getUpdates", {
                 "offset": offset,
                 "timeout": 25,
@@ -1622,7 +1562,7 @@ def health():
         "joinmessage_configured": bool(saved),
         "database_required": True,
         "database_connected": mongo_ready,
-        "polling_lock": "mongodb lease",
+        "polling_mode": "single Render service",
         "polling_active": bool(poller_state["alive"]),
         "last_poll_success": poller_state["last_success"],
         "polling_error": poller_state["last_error"],
