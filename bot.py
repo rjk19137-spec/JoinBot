@@ -954,6 +954,9 @@ def handle_admin_message(message):
     if command == "/default":
         with startmessage_lock:
             startmessage_pending.discard(user_id)
+        with joinmessage_lock:
+            joinmessage_pending.discard(user_id)
+        broadcast_pending.discard(user_id)
         if not mongo_ready:
             send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI first.")
             return
@@ -1014,12 +1017,19 @@ def handle_admin_message(message):
     if command == "/empty":
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
+        with startmessage_lock:
+            startmessage_pending.discard(user_id)
+        broadcast_pending.discard(user_id)
         if clear_join_message():
             send_text(chat_id, "The saved join message has been disabled.")
         else:
             send_text(chat_id, "Could not disable it. Check that MONGODB_URI is configured and MongoDB is reachable.")
         return
     if command == "/broadcast":
+        with startmessage_lock:
+            startmessage_pending.discard(user_id)
+        with joinmessage_lock:
+            joinmessage_pending.discard(user_id)
         broadcast_pending.add(user_id)
         send_text(chat_id, "<b>Broadcast mode</b>\n\nSend the message you want to broadcast. It will be copied directly to every registered user, preserving Telegram formatting, media, GIFs and inline buttons. The message content will not be stored.\n\nSend /cancel to stop.", parse_mode="HTML")
         return
@@ -1258,6 +1268,9 @@ def handle_callback_query(callback):
         elif action == "remove":
             with joinmessage_lock:
                 joinmessage_pending.discard(user_id)
+            with startmessage_lock:
+                startmessage_pending.discard(user_id)
+            broadcast_pending.discard(user_id)
             if clear_join_message():
                 tg("editMessageText", {
                     "chat_id": chat_id, "message_id": message_id,
