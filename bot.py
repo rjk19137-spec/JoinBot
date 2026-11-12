@@ -936,7 +936,7 @@ def handle_admin_message(message):
             send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI first.")
             return
         if not message.get("text"):
-            send_text(chat_id, "Please send the detailed /help text as a text message. HTML formatting is supported.")
+            send_text(chat_id, "Please send the detailed /help text as a text message. Telegram formatting is supported.")
             return
         help_values = {"text": message.get("text"), "entities": message.get("entities"), "saved_at": datetime.utcnow()}
         if _replace_settings_document("help_message", help_values):
