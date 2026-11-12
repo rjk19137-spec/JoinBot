@@ -2,7 +2,6 @@ import os
 import time
 import threading
 import logging
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import mimetypes
 import uuid
@@ -32,8 +31,6 @@ for key in ("ADMIN_IDS", "ADMIN_IDS_2", "ADMIN_IDS_3", "ADMIN_ID"):
             log.warning("Ignoring invalid admin ID in %s", key)
 
 app = Flask(__name__)
-http = requests.Session()
-http.headers.update({"Connection": "keep-alive"})
 offset = 0
 poller_started = False
 poller_lock = threading.Lock()
@@ -81,7 +78,7 @@ def tg(method, payload=None, timeout=35):
         return {"ok": False, "description": "BOT_TOKEN is not configured"}
     started = time.monotonic()
     try:
-        response = http.post(
+        response = requests.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
             json=payload or {},
             timeout=timeout,
@@ -192,6 +189,48 @@ def initialize_users_registry():
 # Run the migration only after its function has been defined.
 if users_collection is not None:
     initialize_users_registry()
+
+
+def _mongo_maintenance_loop():
+    """Monitor MongoDB and reconnect automatically after transient outages."""
+    global mongo_client, mongo_db, media_bucket, mongo_ready, users_collection
+    while True:
+        if mongo_ready:
+            try:
+                mongo_client.admin.command("ping")
+            except Exception:
+                log.exception("MongoDB health check failed; reconnecting will be attempted")
+                mongo_ready = False
+        if not mongo_ready and MONGODB_URI:
+            try:
+                candidate = MongoClient(
+                    MONGODB_URI,
+                    serverSelectionTimeoutMS=5000,
+                    connectTimeoutMS=5000,
+                    socketTimeoutMS=8000,
+                    waitQueueTimeoutMS=5000,
+                )
+                candidate.admin.command("ping")
+                database = candidate.get_default_database()
+                if database is None:
+                    database = candidate["joinbot"]
+                mongo_client = candidate
+                mongo_db = database
+                media_bucket = GridFSBucket(database, bucket_name="joinbot_media")
+                users_collection = database.users
+                mongo_ready = True
+                initialize_users_registry()
+                log.info("MongoDB connection restored")
+            except Exception:
+                log.exception("MongoDB reconnect attempt failed")
+        time.sleep(30)
+
+
+threading.Thread(
+    target=_mongo_maintenance_loop,
+    daemon=True,
+    name="joinbot-mongodb-monitor",
+).start()
 
 
 def get_registered_user_ids():
@@ -547,7 +586,7 @@ def _download_and_store_media(file_id, content_type):
         if reported_size is not None and int(reported_size) > MAX_MEDIA_BYTES:
             log.warning("Refusing %s media larger than 10 MiB (reported=%s bytes)", content_type, reported_size)
             return None
-        response = http.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=60)
+        response = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=60)
         response.raise_for_status()
         media_bytes = response.content
         if len(media_bytes) > MAX_MEDIA_BYTES:
@@ -754,7 +793,7 @@ DEFAULT_ABOUT = (
 )
 
 
-def _with_about_button(reply_markup):
+def _with_about_button(reply_markup, callback_data="about:open"):
     """Add the About control first while preserving every configured button below."""
     markup = dict(reply_markup or {})
     rows = [list(row) for row in (markup.get("inline_keyboard") or []) if isinstance(row, list)]
@@ -771,25 +810,25 @@ def _with_about_button(reply_markup):
             remaining.append(filtered)
     markup["inline_keyboard"] = [[{
         "text": "ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ",
-        "callback_data": "about:open"
+        "callback_data": callback_data
     }], *remaining]
     return markup
 
 
-def _about_page_keyboard():
-    """Show only the Back button while the About page is open."""
+def _about_page_keyboard(callback_data="about:back"):
+    """Show only the Back button while an About page is open."""
     return {
         "inline_keyboard": [[{
             "text": "ʙᴀᴄᴋ",
-            "callback_data": "about:back"
+            "callback_data": callback_data
         }]]
     }
 
 
-def _start_keyboard_for_edit():
+def _start_keyboard_for_edit(callback_data="about:open"):
     """Rebuild the original Start keyboard from its saved template (read-only)."""
     doc = _db_get("start_message")
-    return _with_about_button(doc.get("reply_markup") if doc else None)
+    return _with_about_button(doc.get("reply_markup") if doc else None, callback_data)
 
 
 def _start_content_for_edit(user):
@@ -868,6 +907,45 @@ def _edit_start_message_back(message, user):
     return tg("editMessageCaption", payload)
 
 
+def _edit_help_message_to_about(message):
+    """Edit the existing Help media/text message without storing navigation state."""
+    chat_id = int((message.get("chat") or {}).get("id") or 0)
+    message_id = int(message.get("message_id") or 0)
+    doc = _db_get("start_message")
+    content_type = (doc or {}).get("content_type") or "photo"
+    keyboard = _about_page_keyboard("about:back:help")
+    if content_type == "text":
+        return tg("editMessageText", {
+            "chat_id": chat_id, "message_id": message_id,
+            "text": DEFAULT_ABOUT, "parse_mode": "HTML",
+            "reply_markup": keyboard, "disable_web_page_preview": True,
+        })
+    return tg("editMessageCaption", {
+        "chat_id": chat_id, "message_id": message_id,
+        "caption": DEFAULT_ABOUT, "parse_mode": "HTML",
+        "reply_markup": keyboard,
+    })
+
+
+def _edit_help_message_back(message):
+    """Restore the Help message in place; media remains the same and caption stays empty."""
+    chat_id = int((message.get("chat") or {}).get("id") or 0)
+    message_id = int(message.get("message_id") or 0)
+    doc = _db_get("start_message")
+    content_type = (doc or {}).get("content_type") or "photo"
+    keyboard = _start_keyboard_for_edit("about:open:help")
+    if content_type == "text":
+        return tg("editMessageText", {
+            "chat_id": chat_id, "message_id": message_id,
+            "text": DEFAULT_HELP, "parse_mode": "HTML",
+            "reply_markup": keyboard, "disable_web_page_preview": True,
+        })
+    return tg("editMessageCaption", {
+        "chat_id": chat_id, "message_id": message_id,
+        "caption": "", "reply_markup": keyboard,
+    })
+
+
 def _send_saved_start(chat_id, user):
     # A custom /start message replaces the built-in default completely.
     # Only the built-in default includes the bundled welcome image.
@@ -938,7 +1016,7 @@ DEFAULT_HELP = (
 def _send_help_page(chat_id, user):
     """Send the exact Start media and keyboard, followed by the detailed Help page."""
     doc = _db_get("start_message")
-    keyboard = _with_about_button(doc.get("reply_markup") if doc else None)
+    keyboard = _with_about_button(doc.get("reply_markup") if doc else None, "about:open:help")
     if doc and doc.get("content_type"):
         configured = dict(doc)
         configured["reply_markup"] = keyboard
@@ -1129,8 +1207,6 @@ def handle_admin_message(message):
 
     with startmessage_lock:
         start_pending = user_id in startmessage_pending
-    with startmessage_lock:
-        start_pending = user_id in startmessage_pending
     if start_pending:
         if not mongo_ready:
             send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI in this JoinBot Render service.")
@@ -1283,11 +1359,15 @@ def handle_callback_query(callback):
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
     tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
-    if data in {"about:open", "about:back"}:
+    if data in {"about:open", "about:back", "about:open:help", "about:back:help"}:
         if data == "about:open":
             result = _edit_start_message_to_about(message, user)
-        else:
+        elif data == "about:back":
             result = _edit_start_message_back(message, user)
+        elif data == "about:open:help":
+            result = _edit_help_message_to_about(message)
+        else:
+            result = _edit_help_message_back(message)
         if not result or not result.get("ok"):
             log.warning("Could not edit Start/About message in place: %s", (result or {}).get("description", "Unknown Telegram API error"))
         return
@@ -1381,11 +1461,11 @@ def process_update(update):
         chat_id = int(chat.get("id") or 0)
         text = str(message.get("text") or "").strip()
         command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
-        pending_admin_message = (
-            user_id in startmessage_pending
-            or user_id in joinmessage_pending
-                or user_id in broadcast_pending
-        )
+        with startmessage_lock:
+            start_pending = user_id in startmessage_pending
+        with joinmessage_lock:
+            join_pending = user_id in joinmessage_pending
+        pending_admin_message = start_pending or join_pending or user_id in broadcast_pending
         responds_to_message = (
             chat.get("type") == "private"
             and (command in {"/start", "/help"} or (is_global_admin(user_id) and (
@@ -1460,7 +1540,7 @@ def _process_update_safely(update):
             log.warning("Slow update processing: update_id=%s elapsed=%.2fs", update.get("update_id"), elapsed)
 
 
-update_workers = ThreadPoolExecutor(max_workers=8, thread_name_prefix="joinbot-update")
+poller_state = {"alive": False, "last_success": None, "last_error": None}
 
 
 def poll_loop():
@@ -1468,6 +1548,7 @@ def poll_loop():
     log.info("JoinBot polling loop waiting for exclusive MongoDB lease")
     while not _acquire_poller_lease():
         time.sleep(5)
+    poller_state["alive"] = True
     log.info("JoinBot acquired exclusive polling lease")
     webhook = tg("deleteWebhook", {"drop_pending_updates": False})
     if not webhook.get("ok"):
@@ -1478,6 +1559,7 @@ def poll_loop():
             if time.monotonic() - last_renewal >= 15:
                 if not _renew_poller_lease():
                     log.error("Lost polling lease; stopping this poller")
+                    poller_state["alive"] = False
                     return
                 last_renewal = time.monotonic()
             result = tg("getUpdates", {
@@ -1488,15 +1570,20 @@ def poll_loop():
             if not result.get("ok"):
                 desc = str(result.get("description") or "")
                 log.error("getUpdates failed: %s", desc)
+                poller_state["last_error"] = desc
                 if "Conflict" in desc:
                     time.sleep(8)
                 else:
                     time.sleep(3)
                 continue
+            poller_state["last_success"] = datetime.utcnow().isoformat() + "Z"
+            poller_state["last_error"] = None
+            # Preserve Telegram update order and acknowledge only after handling.
             for update in result.get("result") or []:
+                _process_update_safely(update)
                 offset = max(offset, int(update.get("update_id") or 0) + 1)
-                update_workers.submit(_process_update_safely, update)
-        except Exception:
+        except Exception as exc:
+            poller_state["last_error"] = str(exc)
             log.exception("Polling loop error")
             time.sleep(3)
 
@@ -1514,6 +1601,9 @@ def health():
         "database_required": True,
         "database_connected": mongo_ready,
         "polling_lock": "mongodb lease",
+        "polling_active": bool(poller_state["alive"]),
+        "last_poll_success": poller_state["last_success"],
+        "polling_error": poller_state["last_error"],
         "storage": "mongodb",
     })
 
