@@ -65,7 +65,7 @@ For private replies, the bot sends the matching native Telegram action immediate
 When no one is using the bot, the Render service does not run broadcasts, scan chats, or repeatedly send messages. Its background work is limited to:
 
 - Keep one Telegram long-polling request open using `getUpdates` with a 25-second timeout, waiting for new messages, callbacks, and join requests.
-- Renew the MongoDB single-instance polling lease approximately every 15 seconds (the renewal happens between long-poll requests).
+- Renew the MongoDB single-instance polling lease between long-poll requests (normally about every 25 seconds; the lease expires after 75 seconds).
 - Ping MongoDB approximately every 30 seconds to detect outages and reconnect automatically if the connection drops.
 - Keep the Flask health endpoint available for Render checks.
 - Wait for new Telegram updates; no periodic chat-wide/member-wide processing is performed.
