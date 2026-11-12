@@ -11,8 +11,7 @@ Telegram join-request automation bot.
 ## Commands
 
 - `/start`: shows the configured welcome media, caption, and inline buttons.
-- `/help`: shows the same configured media and all `/start` inline buttons, followed by detailed help instructions without the `/start` caption.
-- `/setstart`: opens the Start Message Settings panel. From there, admins can set the `/start` message, set detailed `/help` content, preview both pages, or restore the built-in start message.
+- `/setstart`: opens the Start Post Settings panel. Admins can set or preview the `/start` post, or restore the built-in default.
 - `/joinmessage`: save a global message/media post to send after successful join-request approval.
 - `/empty`: disable the saved join message only; it does not clear the start message.
 - `/stats`: show live counters, registered users, and service uptime.
@@ -27,7 +26,7 @@ For the `/start` message configured through `/setstart`:
 - `{mention}`: clickable mention of the person who used `/start`.
 - `{bot_mention}`: bot's display name linked to its Telegram bot URL.
 
-The `/help` details are configured from the same `/setstart` settings panel. The help page reuses the saved `/start` media and its complete inline keyboard, but does not display the `/start` caption. If the start message contains media, help details are sent as a separate text message so they can exceed Telegram's media-caption length limit.
+Every configured Start post automatically receives a full-width `ᴀʙᴏᴜᴛ` button in the first inline-keyboard row. All buttons from the configured post remain in the rows below it. The About page contains the built-in bot overview and usage instructions.
 
 For `/joinmessage`:
 - `{mention}`: clickable mention of the user whose request was approved.
