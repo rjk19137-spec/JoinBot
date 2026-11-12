@@ -70,6 +70,8 @@ When no one is using the bot, the Render service does not run broadcasts, scan c
 - Keep the Flask health endpoint available for Render checks.
 - Wait for new Telegram updates; no periodic chat-wide/member-wide processing is performed.
 
+**Render Free plan limitation:** Render spins a Free web service down after 15 minutes without inbound HTTP/WebSocket traffic. Telegram long-polling and outbound MongoDB/API requests do not count as inbound traffic, so this bot cannot guarantee continuous join-request approval on the Free plan while idle. The next inbound request wakes the service, with a cold start of about one minute. Use an always-on paid Render instance for reliable 24/7 polling.
+
 ## Monitoring
 
 The `/health` endpoint reports database connectivity, whether the polling loop has acquired its lease and is active, the last successful poll time, and the most recent polling error. A healthy HTTP response alone does not prove that Telegram permissions are correct in every channel or group.
