@@ -75,11 +75,6 @@ except Exception:
     log.exception("MongoDB connection failed")
 
 
-# Consolidate existing registrations before the polling thread starts.
-if users_collection is not None:
-    initialize_users_registry()
-
-
 def tg(method, payload=None, timeout=35):
     if not BOT_TOKEN:
         return {"ok": False, "description": "BOT_TOKEN is not configured"}
@@ -188,6 +183,11 @@ def initialize_users_registry():
         return False
 
 
+# Run the migration only after its function has been defined.
+if users_collection is not None:
+    initialize_users_registry()
+
+
 def get_registered_user_ids():
     """Read numerical Telegram user IDs from the single comma-separated id field."""
     if users_collection is None:
@@ -217,18 +217,18 @@ def register_user_id(user_id):
                             "in": {
                                 "$cond": [
                                     {"$in": [
-                                        "$new_id",
+                                        "$$new_id",
                                         {"$cond": [
-                                            {"$eq": ["$existing", ""]},
+                                            {"$eq": ["$$existing", ""]},
                                             [],
-                                            {"$split": ["$existing", ", "]}
+                                            {"$split": ["$$existing", ", "]}
                                         ]}
                                     ]},
-                                    "$existing",
+                                    "$$existing",
                                     {"$cond": [
-                                        {"$eq": ["$existing", ""]},
-                                        "$new_id",
-                                        {"$concat": ["$existing", ", ", "$new_id"]}
+                                        {"$eq": ["$$existing", ""]},
+                                        "$$new_id",
+                                        {"$concat": ["$$existing", ", ", "$$new_id"]}
                                     ]}
                                 ]
                             }
