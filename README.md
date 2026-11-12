@@ -31,7 +31,7 @@ For the `/start` message configured through `/setstart`:
 - `{mention}`: clickable mention of the person who used `/start`.
 - `{bot_mention}`: bot's display name linked to its Telegram bot URL.
 
-Every configured Start post automatically receives a dedicated `ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ` button in the first inline-keyboard row. All buttons from the configured post remain in the rows below it. Telegram does not provide a fixed-width setting for inline buttons.
+Every configured Start post automatically receives a dedicated `ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ` button in the first inline-keyboard row. Tapping About edits that exact Start message in place to show the About page and changes only that first button to `ʙᴀᴄᴋ`. Tapping Back edits the same message back to its original Start text/caption and restores the About button. The original media and every other configured button are preserved. This About/Back navigation is stateless: it reads the saved Start template when needed and does not create or update any database record for the page, message ID, or navigation state. Telegram does not provide a fixed-width setting for inline buttons.
 
 The `/help` page reuses the exact Start media and its complete inline keyboard, including the About button and every configured URL/callback button. Its detailed guide is sent separately from the media when necessary, so Telegram's media-caption length limit does not cut off the Help content. For a text-only Start post, the Help guide replaces the Start text while retaining the same keyboard.
 
