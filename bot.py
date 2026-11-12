@@ -937,6 +937,9 @@ def handle_admin_message(message):
     if command == "/setstart":
         with startmessage_lock:
             startmessage_pending.discard(user_id)
+        with joinmessage_lock:
+            joinmessage_pending.discard(user_id)
+        broadcast_pending.discard(user_id)
         send_text(
             chat_id,
             "<b>START MESSAGE SETTINGS</b>\n\n"
@@ -985,6 +988,9 @@ def handle_admin_message(message):
     if command == "/joinmessage":
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
+        with startmessage_lock:
+            startmessage_pending.discard(user_id)
+        broadcast_pending.discard(user_id)
         send_text(
             chat_id,
             "<b>JOIN MESSAGE SETTINGS</b>\n\n"
@@ -1195,6 +1201,9 @@ def handle_callback_query(callback):
     if data.startswith("startcfg:"):
         action = data.split(":", 1)[1]
         if action == "set_start":
+            with joinmessage_lock:
+                joinmessage_pending.discard(user_id)
+            broadcast_pending.discard(user_id)
             with startmessage_lock:
                 startmessage_pending.add(user_id)
             tg("editMessageText", {
@@ -1228,6 +1237,9 @@ def handle_callback_query(callback):
                 "reply_markup": _join_settings_keyboard(),
             })
         elif action == "set":
+            with startmessage_lock:
+                startmessage_pending.discard(user_id)
+            broadcast_pending.discard(user_id)
             with joinmessage_lock:
                 joinmessage_pending.add(user_id)
             tg("sendMessage", {
