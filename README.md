@@ -65,8 +65,8 @@ For private replies, the bot sends the matching native Telegram action immediate
 When no one is using the bot, the Render service does not run broadcasts, scan chats, or repeatedly send messages. Its background work is limited to:
 
 - Keep one Telegram long-polling request open using `getUpdates` with a 25-second timeout, waiting for new messages, callbacks, and join requests.
-- Renew the MongoDB single-instance polling lease between long-poll requests (normally about every 25 seconds; the lease expires after 75 seconds).
-- Ping MongoDB approximately every 30 seconds to detect outages and reconnect automatically if the connection drops.
+- Keep one Telegram long-polling request open and wait for updates; there is no MongoDB polling lease because this deployment uses one Render service.
+- Check the MongoDB connection approximately every 30 seconds. If MongoDB becomes unreachable, mark the database unavailable and retry the connection; after reconnecting, restore the database handles and re-initialize the users registry.
 - Keep the Flask health endpoint available for Render checks.
 - Wait for new Telegram updates; no periodic chat-wide/member-wide processing is performed.
 
@@ -74,7 +74,7 @@ When no one is using the bot, the Render service does not run broadcasts, scan c
 
 ## Monitoring
 
-The `/health` endpoint reports database connectivity, whether the polling loop has acquired its lease and is active, the last successful poll time, and the most recent polling error. A healthy HTTP response alone does not prove that Telegram permissions are correct in every channel or group.
+The `/health` endpoint reports database connectivity, whether the Telegram polling loop is active, the last successful poll time, and the most recent polling error. Polling starts directly because this deployment is configured to run as one Render service; no MongoDB lease is used for instance coordination. MongoDB monitoring is retained for database outage detection and automatic reconnection. A healthy HTTP response alone does not prove that Telegram permissions are correct in every channel or group.
 
 ## Behaviour
 
@@ -83,4 +83,4 @@ The `/health` endpoint reports database connectivity, whether the polling loop h
 - Stores registered users' Telegram IDs in one `users` document as a comma-separated string in the `id` field.
 - Broadcast messages are copied directly from the admin's chat and are never saved by the bot.
 - `/stats` counts requests, successful approvals, failed approvals, start-message uses, and current process uptime.
-- Run exactly one polling instance with the bot token.
+- Deploy exactly one Render service with this bot token. Since there is only one service, the bot does not need a database-backed polling lease. Do not run a second copy with the same bot token, because Telegram permits only one active `getUpdates` polling session per bot token.
