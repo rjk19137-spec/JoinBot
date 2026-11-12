@@ -658,7 +658,7 @@ def _send_stored_media(method, payload, media_id):
             elif value is not None:
                 import json
                 data[key] = json.dumps(value, ensure_ascii=False)
-        response = http.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=data, files=files, timeout=90)
+        response = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=data, files=files, timeout=90)
         result = response.json()
         if not result.get("ok"):
             log.error("Telegram %s failed for stored media: %s", method, result.get("description"))
@@ -980,7 +980,7 @@ def _send_saved_start(chat_id, user):
     if os.path.isfile(image_path):
         try:
             with open(image_path, "rb") as photo:
-                response = http.post(
+                response = requests.post(
                     f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
                     data={
                         "chat_id": str(int(chat_id)),
@@ -1059,7 +1059,7 @@ def _send_help_page(chat_id, user):
     if os.path.isfile(image_path):
         try:
             with open(image_path, "rb") as photo:
-                response = http.post(
+                response = requests.post(
                     f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
                     data={
                         "chat_id": str(int(chat_id)),
