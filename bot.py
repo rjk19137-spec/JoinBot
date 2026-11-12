@@ -1253,18 +1253,18 @@ def health():
 
 
 def configure_bot_commands():
-    """Publish a clean public command menu and a full admin menu in private chats."""
+    """Publish the public menu and the priority-ordered owner menu."""
     public_commands = [
-        {"command": "start", "description": "Start the bot / show welcome message"},
+        {"command": "start", "description": "Start the Adventure ✨"},
     ]
     admin_commands = public_commands + [
-        {"command": "setstart", "description": "Open Start post settings"},
-        {"command": "default", "description": "Restore the built-in /start message"},
-        {"command": "joinmessage", "description": "Set the message sent after approval"},
-        {"command": "empty", "description": "Disable the saved join message"},
-        {"command": "stats", "description": "View bot statistics and uptime"},
-        {"command": "broadcast", "description": "Copy a message to all registered users"},
-        {"command": "cancel", "description": "Cancel an active message setup"},
+        {"command": "setstart", "description": "Set up the Start message"},
+        {"command": "default", "description": "Restore the default Start message"},
+        {"command": "joinmessage", "description": "Set the post-approval message"},
+        {"command": "empty", "description": "Remove the post-approval message"},
+        {"command": "broadcast", "description": "Send a message to all users"},
+        {"command": "stats", "description": "View bot statistics"},
+        {"command": "cancel", "description": "Cancel the current setup"},
     ]
 
     # Keep the public menu minimal; admin commands are exposed only to configured admins.
