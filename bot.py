@@ -855,23 +855,26 @@ DEFAULT_HELP = (
 
 
 def _send_help_page(chat_id, user):
-    """Send the Start media and keyboard with a separate, detailed Help caption."""
+    """Send the exact Start media and keyboard, followed by the detailed Help page."""
     doc = _db_get("start_message")
     keyboard = _with_about_button(doc.get("reply_markup") if doc else None)
     if doc and doc.get("content_type"):
-        content_type = doc.get("content_type")
         configured = dict(doc)
         configured["reply_markup"] = keyboard
-        if content_type in ("video_note", "sticker"):
-            media_result = _copy_saved_message(configured, chat_id, user)
-            if not media_result or not media_result.get("ok"):
-                return media_result
-            return send_text(chat_id, DEFAULT_HELP, parse_mode="HTML", disable_web_page_preview=True)
-        return _copy_saved_message(
-            configured, chat_id, user,
-            override_text=DEFAULT_HELP,
-            override_parse_mode="HTML",
-        )
+        if doc.get("content_type") == "text":
+            return _copy_saved_message(
+                configured, chat_id, user,
+                override_text=DEFAULT_HELP,
+                override_parse_mode="HTML",
+            )
+        # Keep the Start media and its keyboard together. Put the longer Help
+        # guide in a separate message so Telegram's 1024-character caption
+        # limit cannot truncate or reject it.
+        configured["caption"] = None
+        media_result = _copy_saved_message(configured, chat_id, user)
+        if not media_result or not media_result.get("ok"):
+            return media_result
+        return send_text(chat_id, DEFAULT_HELP, parse_mode="HTML", disable_web_page_preview=True)
 
     image_path = os.path.join(os.path.dirname(__file__), "assets", "default_start.jpg")
     if os.path.isfile(image_path):
@@ -881,8 +884,6 @@ def _send_help_page(chat_id, user):
                     f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
                     data={
                         "chat_id": str(int(chat_id)),
-                        "caption": DEFAULT_HELP,
-                        "parse_mode": "HTML",
                         "reply_markup": __import__("json").dumps(keyboard),
                     },
                     files={"photo": ("default_start.jpg", photo, "image/jpeg")},
@@ -890,7 +891,7 @@ def _send_help_page(chat_id, user):
                 )
             result = response.json()
             if result.get("ok"):
-                return result
+                return send_text(chat_id, DEFAULT_HELP, parse_mode="HTML", disable_web_page_preview=True)
             log.error("Default /help photo send failed: %s", result.get("description"))
         except Exception:
             log.exception("Default /help photo send failed; falling back to text")
