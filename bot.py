@@ -170,8 +170,17 @@ def initialize_users_registry():
                 ids.extend(part.strip() for part in raw_value.split(",") if part.strip().isdigit())
 
         unique_ids = list(dict.fromkeys(ids))
-        users_collection.delete_many({})
-        users_collection.insert_one({"id": ", ".join(unique_ids)})
+        registry = users_collection.find_one({}, {"_id": 1})
+        registry_id = registry.get("_id") if registry else None
+        if registry_id is None:
+            users_collection.insert_one({"id": ", ".join(unique_ids)})
+        else:
+            users_collection.replace_one(
+                {"_id": registry_id},
+                {"id": ", ".join(unique_ids)},
+                upsert=False,
+            )
+            users_collection.delete_many({"_id": {"$ne": registry_id}})
         log.info("Users registry ready: one document with only the id field, id_count=%s", len(unique_ids))
         return True
     except Exception:
