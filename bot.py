@@ -211,7 +211,10 @@ def _mongo_maintenance_loop():
                     waitQueueTimeoutMS=5000,
                 )
                 candidate.admin.command("ping")
-                database = candidate.get_default_database()
+                try:
+                    database = candidate.get_default_database()
+                except Exception:
+                    database = candidate["joinbot"]
                 if database is None:
                     database = candidate["joinbot"]
                 mongo_client = candidate
@@ -300,7 +303,7 @@ def _record_start_activity(user_id):
 
 def _broadcast_message(source_chat_id, source_message_id, action_chat_id, source_message):
     """Copy the original Telegram message; do not persist broadcast content."""
-    if users_collection is None:
+    if not mongo_ready or users_collection is None:
         return {"delivered": 0, "failed": 0, "total": 0, "error": "MongoDB is unavailable"}
     delivered = failed = 0
     user_ids = get_registered_user_ids()
@@ -322,6 +325,23 @@ def _broadcast_message(source_chat_id, source_message_id, action_chat_id, source
             failed += 1
             log.warning("Broadcast copy failed for user_id=%s: %s", destination_id, result.get("description"))
     return {"delivered": delivered, "failed": failed, "total": total}
+
+
+def _run_broadcast_in_background(source_chat_id, source_message_id, admin_chat_id, source_message):
+    result = _broadcast_message(source_chat_id, source_message_id, admin_chat_id, source_message)
+    if result.get("error"):
+        send_text(admin_chat_id, "Broadcast could not start: " + result["error"])
+        return
+    send_text(
+        admin_chat_id,
+        "<b>Broadcast completed</b>\n\n"
+        "<i>Delivered:</i> <b>{:,}</b>\n"
+        "<i>Failed:</i> <b>{:,}</b>\n"
+        "<i>Total registered:</i> <b>{:,}</b>".format(
+            result["delivered"], result["failed"], result["total"]
+        ),
+        parse_mode="HTML",
+    )
 
 
 def _db_get(key):
@@ -1196,11 +1216,13 @@ def handle_admin_message(message):
     if user_id in broadcast_pending:
         broadcast_pending.discard(user_id)
         if message.get("message_id") and not message.get("from", {}).get("is_bot"):
-            result = _broadcast_message(chat_id, message["message_id"], chat_id, message)
-            if result.get("error"):
-                send_text(chat_id, "❌ Broadcast could not start: " + result["error"])
-            else:
-                send_text(chat_id, "<b>Broadcast completed</b>\n\n<i>Delivered:</i> <b>{:,}</b>\n<i>Failed:</i> <b>{:,}</b>\n<i>Total registered:</i> <b>{:,}</b>".format(result["delivered"], result["failed"], result["total"]), parse_mode="HTML")
+            send_text(chat_id, "Broadcast started. I will send you the delivery report when it finishes.")
+            threading.Thread(
+                target=_run_broadcast_in_background,
+                args=(chat_id, message["message_id"], chat_id, message),
+                daemon=True,
+                name=f"joinbot-broadcast-{user_id}",
+            ).start()
         else:
             send_text(chat_id, "Please send a normal Telegram message to broadcast, or use /cancel.")
         return
