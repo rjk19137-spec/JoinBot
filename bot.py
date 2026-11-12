@@ -766,9 +766,12 @@ def _with_about_button(reply_markup):
                 isinstance(button, dict)
                 and (
                     button.get("callback_data") in {"about:open", "about:back"}
-                    or str(button.get("text") or "").casefold() in {
-                        "about", "ᴀʙᴏᴜᴛ", "ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ", "ʙᴀᴄᴋ"
-                    }
+                    or (
+                        button.get("callback_data") is None
+                        and str(button.get("text") or "").casefold() in {
+                            "about", "ᴀʙᴏᴜᴛ", "ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ"
+                        }
+                    )
                 )
             )
         ]
@@ -799,22 +802,22 @@ def _start_content_for_edit(user):
             raw = doc.get("text") or ""
             if any(token in raw for token in ("{mention}", "{chat}", "{bot_mention}")):
                 value, entities = _replace_vars_with_entities(raw, doc.get("entities"), user, None)
-                return "text", value, entities
-            return "text", raw, doc.get("entities")
+                return "text", value, entities, None
+            return "text", raw, doc.get("entities"), None
         raw = doc.get("caption") or ""
         if any(token in raw for token in ("{mention}", "{chat}", "{bot_mention}")):
             value, entities = _replace_vars_with_entities(raw, doc.get("caption_entities"), user, None)
-            return "caption", value, entities
-        return "caption", raw, doc.get("caption_entities")
+            return "caption", value, entities, None
+        return "caption", raw, doc.get("caption_entities"), None
 
-    return "caption", _replace_vars_html(DEFAULT_START, user), None
+    return "caption", _replace_vars_html(DEFAULT_START, user), None, "HTML"
 
 
 def _edit_start_message_to_about(message, user):
     """Edit the existing /start message in place; no message state is saved."""
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
-    content_field, _, _ = _start_content_for_edit(user)
+    content_field, _, _, _ = _start_content_for_edit(user)
     keyboard = _about_page_keyboard(message.get("reply_markup"))
     if content_field == "text":
         return tg("editMessageText", {
@@ -838,7 +841,7 @@ def _edit_start_message_back(message, user):
     """Restore the original Start text/caption and About button in the same message."""
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
-    content_field, original_text, entities = _start_content_for_edit(user)
+    content_field, original_text, entities, parse_mode = _start_content_for_edit(user)
     keyboard = _with_about_button(message.get("reply_markup"))
     if content_field == "text":
         payload = {
@@ -850,6 +853,8 @@ def _edit_start_message_back(message, user):
         }
         if entities:
             payload["entities"] = entities
+        elif parse_mode:
+            payload["parse_mode"] = parse_mode
         return tg("editMessageText", payload)
 
     payload = {
@@ -860,6 +865,8 @@ def _edit_start_message_back(message, user):
     }
     if entities:
         payload["caption_entities"] = entities
+    elif parse_mode:
+        payload["parse_mode"] = parse_mode
     return tg("editMessageCaption", payload)
 
 
