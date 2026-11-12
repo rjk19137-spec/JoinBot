@@ -217,18 +217,18 @@ def register_user_id(user_id):
                             "in": {
                                 "$cond": [
                                     {"$in": [
-                                        "$new_id",
+                                        "$$new_id",
                                         {"$cond": [
-                                            {"$eq": ["$existing", ""]},
+                                            {"$eq": ["$$existing", ""]},
                                             [],
-                                            {"$split": ["$existing", ", "]}
+                                            {"$split": ["$$existing", ", "]}
                                         ]}
                                     ]},
-                                    "$existing",
+                                    "$$existing",
                                     {"$cond": [
-                                        {"$eq": ["$existing", ""]},
-                                        "$new_id",
-                                        {"$concat": ["$existing", ", ", "$new_id"]}
+                                        {"$eq": ["$$existing", ""]},
+                                        "$$new_id",
+                                        {"$concat": ["$$existing", ", ", "$$new_id"]}
                                     ]}
                                 ]
                             }
