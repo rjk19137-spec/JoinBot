@@ -773,7 +773,6 @@ def _start_settings_keyboard():
             [{"text": "Set /start Message", "callback_data": "startcfg:set_start"}],
             [
                 {"text": "Preview /start", "callback_data": "startcfg:preview_start"},
-                {"text": "Preview /help", "callback_data": "startcfg:preview_help"},
             ],
             [{"text": "Restore Default /start", "callback_data": "startcfg:reset"}],
             [{"text": "Join Message Settings", "callback_data": "joincfg:open"}],
@@ -924,45 +923,6 @@ def _edit_start_message_back(message, user):
     return tg("editMessageCaption", payload)
 
 
-def _edit_help_message_to_about(message):
-    """Edit the existing Help media/text message without storing navigation state."""
-    chat_id = int((message.get("chat") or {}).get("id") or 0)
-    message_id = int(message.get("message_id") or 0)
-    # Do not read Start/About settings from MongoDB to render About.
-    # The incoming Telegram message tells us whether to edit text or caption.
-    keyboard = _about_page_keyboard("about:back:help")
-    if message.get("text") is not None:
-        return tg("editMessageText", {
-            "chat_id": chat_id, "message_id": message_id,
-            "text": _default_about_text(), "parse_mode": "HTML",
-            "reply_markup": keyboard, "disable_web_page_preview": True,
-        })
-    return tg("editMessageCaption", {
-        "chat_id": chat_id, "message_id": message_id,
-        "caption": _default_about_text(), "parse_mode": "HTML",
-        "reply_markup": keyboard,
-    })
-
-
-def _edit_help_message_back(message):
-    """Restore the Help message in place; media remains the same and caption stays empty."""
-    chat_id = int((message.get("chat") or {}).get("id") or 0)
-    message_id = int(message.get("message_id") or 0)
-    doc = _db_get("start_message")
-    content_type = (doc or {}).get("content_type") or "photo"
-    keyboard = _start_keyboard_for_edit("about:open:help")
-    if content_type == "text":
-        return tg("editMessageText", {
-            "chat_id": chat_id, "message_id": message_id,
-            "text": DEFAULT_HELP, "parse_mode": "HTML",
-            "reply_markup": keyboard, "disable_web_page_preview": True,
-        })
-    return tg("editMessageCaption", {
-        "chat_id": chat_id, "message_id": message_id,
-        "caption": "", "reply_markup": keyboard,
-    })
-
-
 def _send_saved_start(chat_id, user):
     # A custom /start message replaces the built-in default completely.
     # Only the built-in default includes the bundled welcome image.
@@ -997,86 +957,6 @@ def _send_saved_start(chat_id, user):
     return send_text(chat_id, text, parse_mode="HTML", disable_web_page_preview=True, reply_markup=_with_about_button(None))
 
 
-DEFAULT_HELP = (
-    "<b>JOINBOT — HELP &amp; SETUP GUIDE</b>\n\n"
-    "<b>What JoinBot does</b>\n"
-    "JoinBot automatically approves pending join requests for channels and groups where it has the required administrator access. "
-    "It can also send a configured welcome message to a member after approval.\n\n"
-    "<b>For channel and group owners</b>\n"
-    "1. Add JoinBot to your channel or group.\n"
-    "2. Promote it to administrator.\n"
-    "3. Enable the <b>Invite Users / Add Members</b> permission.\n"
-    "4. Enable join requests for the invite link you share.\n"
-    "5. Use <code>/setstart</code> to configure the public Start post.\n"
-    "6. Use <code>/joinmessage</code> to configure the message sent after a successful approval.\n\n"
-    "<b>For members</b>\n"
-    "Open the channel or group invite link and submit a join request. When JoinBot has the required access, it approves the pending request automatically. "
-    "If approval does not happen, contact that channel or group administrator.\n\n"
-    "<b>Available commands</b>\n"
-    "<code>/start</code> — Open the welcome post.\n"
-    "<code>/help</code> — Open this complete guide.\n\n"
-    "<b>Owner commands</b>\n"
-    "<code>/setstart</code> — Configure the Start post and preview the Help page.\n"
-    "<code>/default</code> — Restore the built-in Start post.\n"
-    "<code>/joinmessage</code> — Open Join Message settings.\n"
-    "<code>/empty</code> — Remove the saved Join Message.\n"
-    "<code>/broadcast</code> — Copy a message to registered users.\n"
-    "<code>/stats</code> — View bot statistics.\n"
-    "<code>/cancel</code> — Cancel an active setup.\n\n"
-    "<b>Important</b>\n"
-    "JoinBot cannot approve requests unless it is an administrator with the required permission in that specific chat. "
-    "The bot must remain an administrator while join requests are being processed.\n\n"
-    "<i>Use the buttons below to open the same links and options shown in the Start post.</i>"
-)
-
-
-def _send_help_page(chat_id, user):
-    """Send the exact Start media and keyboard, followed by the detailed Help page."""
-    doc = _db_get("start_message")
-    keyboard = _with_about_button(doc.get("reply_markup") if doc else None, "about:open:help")
-    if doc and doc.get("content_type"):
-        configured = dict(doc)
-        configured["reply_markup"] = keyboard
-        if doc.get("content_type") == "text":
-            return _copy_saved_message(
-                configured, chat_id, user,
-                override_text=DEFAULT_HELP,
-                override_parse_mode="HTML",
-            )
-        # Keep the Start media and its keyboard together. Put the longer Help
-        # guide in a separate message so Telegram's 1024-character caption
-        # limit cannot truncate or reject it.
-        configured["caption"] = None
-        media_result = _copy_saved_message(configured, chat_id, user)
-        if not media_result or not media_result.get("ok"):
-            return media_result
-        return send_text(chat_id, DEFAULT_HELP, parse_mode="HTML", disable_web_page_preview=True)
-
-    image_path = os.path.join(os.path.dirname(__file__), "assets", "default_start.jpg")
-    if os.path.isfile(image_path):
-        try:
-            with open(image_path, "rb") as photo:
-                response = requests.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-                    data={
-                        "chat_id": str(int(chat_id)),
-                        "reply_markup": __import__("json").dumps(keyboard),
-                    },
-                    files={"photo": ("default_start.jpg", photo, "image/jpeg")},
-                    timeout=25,
-                )
-            result = response.json()
-            if result.get("ok"):
-                return send_text(chat_id, DEFAULT_HELP, parse_mode="HTML", disable_web_page_preview=True)
-            log.error("Default /help photo send failed: %s", result.get("description"))
-        except Exception:
-            log.exception("Default /help photo send failed; falling back to text")
-    return send_text(
-        chat_id, DEFAULT_HELP, parse_mode="HTML",
-        disable_web_page_preview=True, reply_markup=keyboard,
-    )
-
-
 def send_text(chat_id, text, **kwargs):
     payload = {"chat_id": int(chat_id), "text": text}
     payload.update(kwargs)
@@ -1105,9 +985,6 @@ def handle_admin_message(message):
             name=f"start-record-{user_id}",
         ).start()
         return
-    if command == "/help":
-        _send_help_page(chat_id, user)
-        return
     if not is_global_admin(user_id):
         return
     if command == "/setstart":
@@ -1121,7 +998,6 @@ def handle_admin_message(message):
             "<b>START MESSAGE SETTINGS</b>\n\n"
             "Choose an action below. Your saved post can contain text or supported media, a caption, formatting, and inline buttons. "
             "The About button is inserted as the first button row; your own buttons stay underneath.\n\n"
-            "<b>Help page:</b> <code>/help</code> uses the same Start media and buttons, but displays the full setup guide instead of your Start caption.\n\n"
             "Send <code>/cancel</code> to stop an active setup.",
             parse_mode="HTML",
             reply_markup=_start_settings_keyboard(),
@@ -1378,15 +1254,11 @@ def handle_callback_query(callback):
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
     tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
-    if data in {"about:open", "about:back", "about:open:help", "about:back:help"}:
+    if data in {"about:open", "about:back"}:
         if data == "about:open":
             result = _edit_start_message_to_about(message, user)
-        elif data == "about:back":
-            result = _edit_start_message_back(message, user)
-        elif data == "about:open:help":
-            result = _edit_help_message_to_about(message)
         else:
-            result = _edit_help_message_back(message)
+            result = _edit_start_message_back(message, user)
         if not result or not result.get("ok"):
             log.warning("Could not edit Start/About message in place: %s", (result or {}).get("description", "Unknown Telegram API error"))
         return
@@ -1408,14 +1280,12 @@ def handle_callback_query(callback):
             })
         elif action == "preview_start":
             _send_saved_start(chat_id, user)
-        elif action == "preview_help":
-            _send_help_page(chat_id, user)
         elif action == "reset":
             if mongo_ready:
                 mongo_db.settings.delete_one({"_id": "start_message"})
                 tg("editMessageText", {
                     "chat_id": chat_id, "message_id": message_id,
-                    "text": "Built-in Start post restored. The Help page will use the built-in image and default Start buttons.",
+                    "text": "Built-in Start post restored.",
                     "reply_markup": _start_settings_keyboard(),
                 })
             else:
@@ -1487,7 +1357,7 @@ def process_update(update):
         pending_admin_message = start_pending or join_pending or user_id in broadcast_pending
         responds_to_message = (
             chat.get("type") == "private"
-            and (command in {"/start", "/help"} or (is_global_admin(user_id) and (
+            and (command == "/start" or (is_global_admin(user_id) and (
                 command in {"/setstart", "/default", "/stats", "/joinmessage", "/cancel", "/empty", "/broadcast"}
                 or pending_admin_message
             )))
