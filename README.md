@@ -12,10 +12,8 @@ Telegram join-request automation bot.
 
 **Available to everyone**
 - `/start`: shows the configured welcome media, caption, and inline buttons.
-- `/help`: shows the same Start media and inline buttons, followed by a detailed guide for members and channel/group owners. The Help guide replaces the Start caption; it does not simply repeat it.
 
 **Owner commands**
-- `/setstart`: opens the Start Message Settings panel. Owners can set or preview the Start post, preview the Help page, restore the built-in Start post, and open Join Message settings.
 - `/default`: restores the built-in Start post.
 - `/joinmessage`: opens Join Message settings to set, preview, or remove the post sent after successful join-request approval.
 - `/empty`: removes the saved Join Message only; it does not clear the Start post.
@@ -23,7 +21,6 @@ Telegram join-request automation bot.
 - `/broadcast`: copies the next message to all registered users, preserving Telegram formatting, media, GIFs, and inline buttons. Broadcast content is not stored.
 - `/cancel`: cancels an active message setup.
 
-Only user IDs configured in the Render admin variables can use owner commands. Anyone can use `/start` and `/help`.
 
 ## Message variables
 
@@ -33,7 +30,6 @@ For the `/start` message configured through `/setstart`:
 
 Every configured Start post automatically receives a dedicated `ᴀʙᴏᴜᴛ ᴊᴏɪɴʙᴏᴛ` button in the first inline-keyboard row. Tapping About edits that exact Start message in place to show the About page; while About is open, the keyboard contains only the `ʙᴀᴄᴋ` button. Tapping Back edits the same message back to its original Start text/caption and restores the About button and every other configured Start button. The original media is preserved throughout. This About/Back navigation is stateless: it reads the saved Start template when needed and does not create or update any database record for the page, message ID, or navigation state. Telegram does not provide a fixed-width setting for inline buttons.
 
-The `/help` page reuses the exact Start media and its complete inline keyboard, including the About button and every configured URL/callback button. Its detailed guide is sent separately from the media when necessary, so Telegram's media-caption length limit does not cut off the Help content. For a text-only Start post, the Help guide replaces the Start text while retaining the same keyboard.
 
 The `/setstart` panel includes Start setup, Start preview, Help preview, default restore, and a shortcut to Join Message settings. The `/joinmessage` panel supports setting, previewing, and removing the post sent after successful approval.
 
