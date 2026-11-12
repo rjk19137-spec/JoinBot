@@ -643,6 +643,8 @@ def _copy_saved_message(doc, destination_chat_id, user, chat=None, override_text
     if content_type == "video_note":
         # Reuse Telegram's file_id for a fast send; fall back to GridFS bytes for older configs.
         video_payload = {"chat_id": int(destination_chat_id), "video_note": original_file_id or "attach://mediafile"}
+        if markup:
+            video_payload["reply_markup"] = markup
         return tg("sendVideoNote", video_payload) if original_file_id else _send_stored_media("sendVideoNote", video_payload, media_id)
     if content_type == "sticker":
         sticker_payload = {"chat_id": int(destination_chat_id), "sticker": original_file_id or "attach://mediafile"}
@@ -885,7 +887,6 @@ def handle_admin_message(message):
             f"✉️ <i>Start commands</i>  <b>{(stats or {}).get('starts', 0):,}</b>",
             "",
             f"⏱ <i>Process uptime</i>  <b>{hours}h {mins}m</b>",
-            "<i>User IDs expire automatically after one year.</i>",
         ]
         send_text(chat_id, "\n".join(lines), parse_mode="HTML")
         return
