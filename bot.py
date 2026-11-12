@@ -609,7 +609,7 @@ def _send_stored_media(method, payload, media_id):
         return {"ok": False, "description": str(exc)}
 
 
-def _copy_saved_message(doc, destination_chat_id, user, chat=None, override_text=None):
+def _copy_saved_message(doc, destination_chat_id, user, chat=None, override_text=None, override_parse_mode=None):
     """Recreate the saved message from MongoDB content and media bytes."""
     content_type = doc.get("content_type") or "text"
     markup = doc.get("reply_markup")
@@ -625,7 +625,10 @@ def _copy_saved_message(doc, destination_chat_id, user, chat=None, override_text
     payload = {"chat_id": int(destination_chat_id)}
     if content_type == "text":
         source_text = text or ""
-        if has_vars:
+        if override_text is not None and override_parse_mode:
+            payload["text"] = source_text
+            payload["parse_mode"] = override_parse_mode
+        elif has_vars:
             payload["text"], payload["entities"] = _replace_vars_with_entities(source_text, doc.get("entities"), user, chat)
         else:
             payload["text"] = source_text
@@ -659,7 +662,10 @@ def _copy_saved_message(doc, destination_chat_id, user, chat=None, override_text
         return {"ok": False, "description": f"Unsupported saved media type: {content_type}"}
     payload[media_key] = original_file_id if original_file_id else "attach://mediafile"
     if caption is not None:
-        if has_vars:
+        if override_text is not None and override_parse_mode:
+            payload["caption"] = caption
+            payload["parse_mode"] = override_parse_mode
+        elif has_vars:
             payload["caption"], payload["caption_entities"] = _replace_vars_with_entities(caption, doc.get("caption_entities"), user, chat)
         else:
             payload["caption"] = caption
@@ -708,9 +714,23 @@ def _message_metadata(message):
 def _start_settings_keyboard():
     return {
         "inline_keyboard": [
-            [{"text": "Set Start Post", "callback_data": "startcfg:set_start"}],
-            [{"text": "Preview Start Post", "callback_data": "startcfg:preview_start"}],
-            [{"text": "Restore Default Start", "callback_data": "startcfg:reset"}],
+            [{"text": "Set /start Message", "callback_data": "startcfg:set_start"}],
+            [
+                {"text": "Preview /start", "callback_data": "startcfg:preview_start"},
+                {"text": "Preview /help", "callback_data": "startcfg:preview_help"},
+            ],
+            [{"text": "Restore Default /start", "callback_data": "startcfg:reset"}],
+            [{"text": "Join Message Settings", "callback_data": "joincfg:open"}],
+        ]
+    }
+
+
+def _join_settings_keyboard():
+    return {
+        "inline_keyboard": [
+            [{"text": "Set Join Message", "callback_data": "joincfg:set"}],
+            [{"text": "Preview Join Message", "callback_data": "joincfg:preview"}],
+            [{"text": "Remove Join Message", "callback_data": "joincfg:remove"}],
         ]
     }
 
@@ -801,6 +821,85 @@ def _send_saved_start(chat_id, user):
     return send_text(chat_id, text, parse_mode="HTML", disable_web_page_preview=True, reply_markup=_with_about_button(None))
 
 
+DEFAULT_HELP = (
+    "<b>JOINBOT — HELP &amp; SETUP GUIDE</b>\n\n"
+    "<b>What JoinBot does</b>\n"
+    "JoinBot automatically approves pending join requests for channels and groups where it has the required administrator access. "
+    "It can also send a configured welcome message to a member after approval.\n\n"
+    "<b>For channel and group owners</b>\n"
+    "1. Add JoinBot to your channel or group.\n"
+    "2. Promote it to administrator.\n"
+    "3. Enable the <b>Invite Users / Add Members</b> permission.\n"
+    "4. Enable join requests for the invite link you share.\n"
+    "5. Use <code>/setstart</code> to configure the public Start post.\n"
+    "6. Use <code>/joinmessage</code> to configure the message sent after a successful approval.\n\n"
+    "<b>For members</b>\n"
+    "Open the channel or group invite link and submit a join request. When JoinBot has the required access, it approves the pending request automatically. "
+    "If approval does not happen, contact that channel or group administrator.\n\n"
+    "<b>Available commands</b>\n"
+    "<code>/start</code> — Open the welcome post.\n"
+    "<code>/help</code> — Open this complete guide.\n\n"
+    "<b>Owner commands</b>\n"
+    "<code>/setstart</code> — Configure the Start post and preview the Help page.\n"
+    "<code>/default</code> — Restore the built-in Start post.\n"
+    "<code>/joinmessage</code> — Open Join Message settings.\n"
+    "<code>/empty</code> — Remove the saved Join Message.\n"
+    "<code>/broadcast</code> — Copy a message to registered users.\n"
+    "<code>/stats</code> — View bot statistics.\n"
+    "<code>/cancel</code> — Cancel an active setup.\n\n"
+    "<b>Important</b>\n"
+    "JoinBot cannot approve requests unless it is an administrator with the required permission in that specific chat. "
+    "The bot must remain an administrator while join requests are being processed.\n\n"
+    "<i>Use the buttons below to open the same links and options shown in the Start post.</i>"
+)
+
+
+def _send_help_page(chat_id, user):
+    """Send the Start media and keyboard with a separate, detailed Help caption."""
+    doc = _db_get("start_message")
+    keyboard = _with_about_button(doc.get("reply_markup") if doc else None)
+    if doc and doc.get("content_type"):
+        content_type = doc.get("content_type")
+        configured = dict(doc)
+        configured["reply_markup"] = keyboard
+        if content_type in ("video_note", "sticker"):
+            media_result = _copy_saved_message(configured, chat_id, user)
+            if not media_result or not media_result.get("ok"):
+                return media_result
+            return send_text(chat_id, DEFAULT_HELP, parse_mode="HTML", disable_web_page_preview=True)
+        return _copy_saved_message(
+            configured, chat_id, user,
+            override_text=DEFAULT_HELP,
+            override_parse_mode="HTML",
+        )
+
+    image_path = os.path.join(os.path.dirname(__file__), "assets", "default_start.jpg")
+    if os.path.isfile(image_path):
+        try:
+            with open(image_path, "rb") as photo:
+                response = http.post(
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
+                    data={
+                        "chat_id": str(int(chat_id)),
+                        "caption": DEFAULT_HELP,
+                        "parse_mode": "HTML",
+                        "reply_markup": __import__("json").dumps(keyboard),
+                    },
+                    files={"photo": ("default_start.jpg", photo, "image/jpeg")},
+                    timeout=25,
+                )
+            result = response.json()
+            if result.get("ok"):
+                return result
+            log.error("Default /help photo send failed: %s", result.get("description"))
+        except Exception:
+            log.exception("Default /help photo send failed; falling back to text")
+    return send_text(
+        chat_id, DEFAULT_HELP, parse_mode="HTML",
+        disable_web_page_preview=True, reply_markup=keyboard,
+    )
+
+
 def send_text(chat_id, text, **kwargs):
     payload = {"chat_id": int(chat_id), "text": text}
     payload.update(kwargs)
@@ -822,14 +921,15 @@ def handle_admin_message(message):
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
     if command == "/start":
         _send_saved_start(chat_id, user)
-        # Persistence and counters must not keep the action indicator running
-        # after the welcome message has already been delivered.
         threading.Thread(
             target=_record_start_activity,
             args=(user_id,),
             daemon=True,
             name=f"start-record-{user_id}",
         ).start()
+        return
+    if command == "/help":
+        _send_help_page(chat_id, user)
         return
     if not is_global_admin(user_id):
         return
@@ -838,9 +938,11 @@ def handle_admin_message(message):
             startmessage_pending.discard(user_id)
         send_text(
             chat_id,
-            "<b>Start Post Settings</b>\n\n"
-            "Send a text or media post to set the bot's Start post. An About button will be added as the first full-width button row.\n\n"
-            "Use /cancel to close an active setup.",
+            "<b>START MESSAGE SETTINGS</b>\n\n"
+            "Choose an action below. Your saved post can contain text or supported media, a caption, formatting, and inline buttons. "
+            "The About button is inserted as the first button row; your own buttons stay underneath.\n\n"
+            "<b>Help page:</b> <code>/help</code> uses the same Start media and buttons, but displays the full setup guide instead of your Start caption.\n\n"
+            "Send <code>/cancel</code> to stop an active setup.",
             parse_mode="HTML",
             reply_markup=_start_settings_keyboard(),
         )
@@ -881,8 +983,18 @@ def handle_admin_message(message):
         return
     if command == "/joinmessage":
         with joinmessage_lock:
-            joinmessage_pending.add(user_id)
-        send_text(chat_id, "✦ Set Join Message\n\nSend a text or media message to deliver after approval. Formatting, media and available inline buttons will be saved.\n\nVariables (tap to copy):\n• <code>{mention}</code> — clickable user mention\n• <code>{chat}</code> — destination chat name\n• <code>{bot_mention}</code> — bot name with its Telegram link\n\nSend /empty to remove the saved join message.\nSend <code>/cancel</code> to cancel.", parse_mode="HTML")
+            joinmessage_pending.discard(user_id)
+        send_text(
+            chat_id,
+            "<b>JOIN MESSAGE SETTINGS</b>\n\n"
+            "Choose whether to set a new post, preview the saved post, or remove it. "
+            "The saved message is delivered to a member after their join request is successfully approved.\n\n"
+            "Variables: <code>{mention}</code> (member mention), <code>{chat}</code> (destination chat), "
+            "<code>{bot_mention}</code> (bot link).\n\n"
+            "Use <code>/cancel</code> to cancel an active setup.",
+            parse_mode="HTML",
+            reply_markup=_join_settings_keyboard(),
+        )
         return
     if command == "/cancel":
         with joinmessage_lock:
@@ -1076,29 +1188,72 @@ def handle_callback_query(callback):
     if data == "about:open":
         _send_about(chat_id)
         return
-    if not is_global_admin(user_id) or not data.startswith("startcfg:"):
+    if not is_global_admin(user_id):
         return
-    action = data.split(":", 1)[1]
-    if action == "set_start":
-        with startmessage_lock:
-            startmessage_pending.add(user_id)
-        tg("editMessageText", {
-            "chat_id": chat_id, "message_id": message_id,
-            "text": "Send the complete Start post now. You can send text or media with a caption and inline buttons. The bot will place a full-width ABOUT button in the first row automatically.\n\nVariables: <code>{mention}</code>, <code>{bot_mention}</code>.\n\nSend /cancel to stop.",
-            "parse_mode": "HTML",
-        })
-    elif action == "preview_start":
-        _send_saved_start(chat_id, user)
-    elif action == "reset":
-        if mongo_ready:
-            mongo_db.settings.delete_one({"_id": "start_message"})
+
+    if data.startswith("startcfg:"):
+        action = data.split(":", 1)[1]
+        if action == "set_start":
+            with startmessage_lock:
+                startmessage_pending.add(user_id)
             tg("editMessageText", {
                 "chat_id": chat_id, "message_id": message_id,
-                "text": "Built-in default Start post restored. The ABOUT button and default About page are active.",
-                "reply_markup": _start_settings_keyboard(),
+                "text": "Send the complete Start post now. You can send text or supported media with a caption and inline buttons. The About button is added automatically as the first row, and your own buttons remain below it.\n\nVariables: <code>{mention}</code>, <code>{bot_mention}</code>.\n\nSend /cancel to stop.",
+                "parse_mode": "HTML",
             })
-        else:
-            tg("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": "MongoDB is unavailable."})
+        elif action == "preview_start":
+            _send_saved_start(chat_id, user)
+        elif action == "preview_help":
+            _send_help_page(chat_id, user)
+        elif action == "reset":
+            if mongo_ready:
+                mongo_db.settings.delete_one({"_id": "start_message"})
+                tg("editMessageText", {
+                    "chat_id": chat_id, "message_id": message_id,
+                    "text": "Built-in Start post restored. The Help page will use the built-in image and default Start buttons.",
+                    "reply_markup": _start_settings_keyboard(),
+                })
+            else:
+                tg("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": "MongoDB is unavailable."})
+        return
+
+    if data.startswith("joincfg:"):
+        action = data.split(":", 1)[1]
+        if action == "open":
+            tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": "<b>JOIN MESSAGE SETTINGS</b>\n\nSet, preview, or remove the post sent after successful join-request approval.",
+                "parse_mode": "HTML",
+                "reply_markup": _join_settings_keyboard(),
+            })
+        elif action == "set":
+            with joinmessage_lock:
+                joinmessage_pending.add(user_id)
+            tg("sendMessage", {
+                "chat_id": chat_id,
+                "text": "Send the text or media post to deliver after a successful approval. Formatting, media, and inline buttons are preserved.\n\nVariables: <code>{mention}</code>, <code>{chat}</code>, <code>{bot_mention}</code>.\n\nSend /cancel to stop.",
+                "parse_mode": "HTML",
+            })
+        elif action == "preview":
+            saved = get_join_message()
+            if saved:
+                result = _copy_saved_message(saved, chat_id, user)
+                if not result or not result.get("ok"):
+                    send_text(chat_id, "Could not preview the saved Join Message.")
+            else:
+                send_text(chat_id, "No Join Message is currently saved.")
+        elif action == "remove":
+            with joinmessage_lock:
+                joinmessage_pending.discard(user_id)
+            if clear_join_message():
+                tg("editMessageText", {
+                    "chat_id": chat_id, "message_id": message_id,
+                    "text": "Saved Join Message removed.",
+                    "reply_markup": _join_settings_keyboard(),
+                })
+            else:
+                send_text(chat_id, "Could not remove the Join Message. Check the MongoDB connection.")
+        return
 
 
 def process_update(update):
@@ -1121,7 +1276,7 @@ def process_update(update):
         )
         responds_to_message = (
             chat.get("type") == "private"
-            and (command == "/start" or (is_global_admin(user_id) and (
+            and (command in {"/start", "/help"} or (is_global_admin(user_id) and (
                 command in {"/setstart", "/default", "/stats", "/joinmessage", "/cancel", "/empty", "/broadcast"}
                 or pending_admin_message
             )))
@@ -1256,12 +1411,13 @@ def configure_bot_commands():
     """Publish the public menu and the priority-ordered owner menu."""
     public_commands = [
         {"command": "start", "description": "Start the Adventure ✨"},
+        {"command": "help", "description": "Read the complete bot guide"},
     ]
     admin_commands = public_commands + [
-        {"command": "setstart", "description": "Set up the Start message"},
-        {"command": "default", "description": "Restore the default Start message"},
-        {"command": "joinmessage", "description": "Set the post-approval message"},
-        {"command": "empty", "description": "Remove the post-approval message"},
+        {"command": "setstart", "description": "Configure Start and Help posts"},
+        {"command": "default", "description": "Restore the default Start post"},
+        {"command": "joinmessage", "description": "Open Join Message settings"},
+        {"command": "empty", "description": "Remove the saved Join Message"},
         {"command": "broadcast", "description": "Send a message to all users"},
         {"command": "stats", "description": "View bot statistics"},
         {"command": "cancel", "description": "Cancel the current setup"},
