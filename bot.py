@@ -307,6 +307,11 @@ def _broadcast_message(source_chat_id, source_message_id, action_chat_id, source
     total = len(user_ids)
     for destination_id in user_ids:
         payload = {"chat_id": int(destination_id), "from_chat_id": int(source_chat_id), "message_id": int(source_message_id)}
+        # copyMessage does not automatically retain the source inline keyboard;
+        # pass it explicitly so URL/callback buttons are delivered with the copy.
+        reply_markup = source_message.get("reply_markup")
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
         result = tg("copyMessage", payload, timeout=35)
         if result.get("ok"):
             delivered += 1
