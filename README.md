@@ -49,7 +49,7 @@ The root-level `default_start.jpg` is not used by the current /start handler. Th
 
 ## Telegram action status
 
-For private replies, the bot sends the matching native Telegram action immediately and refreshes it every four seconds while processing is in progress. Telegram clears the action when the reply is delivered. Slow Telegram API calls and update-processing delays are logged for diagnosis.
+For private replies, the bot sends the matching native Telegram action immediately and refreshes it every four seconds while processing is in progress. Telegram clears the action when the reply is delivered. Slow Telegram API calls and update-processing delays are logged for diagnosis. Incoming updates are dispatched to a bounded worker pool so a slow reply or media operation does not block the polling loop from receiving other updates.
 
 ## Behaviour
 
