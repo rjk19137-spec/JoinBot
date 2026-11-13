@@ -466,16 +466,17 @@ def _replace_vars_with_entities(template, entities, user, chat=None):
     last = str(user.get("last_name") or "").strip()
     user_name = " ".join(part for part in (first, last) if part).strip() or "there"
     user_id = int(user.get("id") or 0)
-    bot_name = str(os.environ.get("BOT_DISPLAY_NAME", "JoinBot")).strip() or "JoinBot"
+    bot_name = str(os.environ.get("BOT_DISPLAY_NAME", "")).strip()
     bot_username = str(os.environ.get("BOT_USERNAME", "")).strip().lstrip("@")
-    # Prefer cached getMe data; fallback is intentionally non-blocking on the common path.
-    cached_bot = _bot_mention_cache.get("value")
-    if cached_bot:
+    # Resolve the bot profile once and reuse the one-hour cache for both name variables.
+    if not bot_name or not bot_username:
+        profile_link = _bot_mention()
         import re
-        match = re.search(r'<a href="https://t.me/([^"]+)">([^<]+)</a>', cached_bot)
+        match = re.search(r'<a href="https://t.me/([^"]+)">([^<]+)</a>', profile_link)
         if match:
-            bot_username = html.unescape(match.group(1))
-            bot_name = html.unescape(match.group(2))
+            bot_username = bot_username or html.unescape(match.group(1))
+            bot_name = bot_name or html.unescape(match.group(2))
+    bot_name = bot_name or "JoinBot"
     chat_name = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "this chat")
     replacements = {
         "{user_name}": (user_name, None),
@@ -580,12 +581,18 @@ def _replace_vars_html(template, user, chat=None):
     user_id = int(user.get("id") or 0)
     mention = f'<a href="tg://user?id={user_id}">{html.escape(user_name)}</a>' if user_id else html.escape(user_name)
     chat_name = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "this chat")
+    profile_link = _bot_mention()
+    bot_plain_name = str(os.environ.get("BOT_DISPLAY_NAME", "")).strip()
+    if not bot_plain_name:
+        import re
+        match = re.search(r'<a href="https://t.me/[^"]+">([^<]+)</a>', profile_link)
+        bot_plain_name = html.unescape(match.group(1)) if match else "JoinBot"
     return (str(template or "")
             .replace("{user_name}", html.escape(user_name))
             .replace("{mention}", mention)
             .replace("{chat}", html.escape(chat_name))
-            .replace("{bot_name}", html.escape(str(os.environ.get("BOT_DISPLAY_NAME", "JoinBot")).strip() or "JoinBot"))
-            .replace("{bot_mention}", _bot_mention()))
+            .replace("{bot_name}", html.escape(bot_plain_name))
+            .replace("{bot_mention}", profile_link))
 
 
 def _stat_inc(field):
@@ -673,7 +680,7 @@ def _send_stored_media(method, payload, media_id):
         return result
     except Exception as exc:
         log.error("Could not send MongoDB-stored media (media transfer failed)")
-        return {"ok": False, "description": str(exc)}
+        return {"ok": False, "description": "Media transfer failed"}
 
 
 def _copy_saved_message(doc, destination_chat_id, user, chat=None, override_text=None, override_parse_mode=None):
@@ -895,7 +902,7 @@ def _start_prompt_text(kind, slot=None, step=None):
     variables = ("\n\n<b>Available variables</b>\n<code>{user_name}</code>\n"
                  "<code>{mention}</code>\n<code>{bot_name}</code>\n<code>{bot_mention}</code>")
     if kind == "caption":
-        return "<i>Send the new Start caption as a text message.</i>" + variables
+        return "<i>Send the new Start caption as a text message (maximum 1,024 characters).</i>" + variables
     if kind == "media":
         return "<i>Send the media file for the Start message now.</i>"
     if step == "url":
@@ -1266,6 +1273,9 @@ def handle_admin_message(message):
             if message.get("text") is None:
                 send_text(chat_id, "Please send the caption as a text message.")
                 return
+            if _utf16_len(message.get("text", "")) > 1024:
+                send_text(chat_id, "The Start caption must be 1,024 characters or fewer because it is sent with media.")
+                return
             if _replace_settings_document("start_caption", {"text": message.get("text", ""),
                                                               "entities": message.get("entities") or []}):
                 _delete_user_input(message)
@@ -1318,7 +1328,7 @@ def handle_admin_message(message):
             from urllib.parse import urlparse
             value = str(message.get("text") or "").strip()
             parsed = urlparse(value)
-            if parsed.scheme not in ("http", "https") or not parsed.netloc or any(ch.isspace() for ch in value):
+            if len(value) > 2048 or parsed.scheme not in ("http", "https") or not parsed.netloc or any(ch.isspace() for ch in value):
                 send_text(chat_id, "Please send a valid http:// or https:// URL.")
                 return
             slot = int(setup["slot"])
