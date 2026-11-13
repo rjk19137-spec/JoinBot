@@ -103,7 +103,7 @@ def tg(method, payload=None, timeout=35):
         if method != "getUpdates" and elapsed >= 2.5:
             log.warning("Slow Telegram API call: method=%s elapsed=%.2fs ok=%s", method, elapsed, result.get("ok"))
         if not result.get("ok"):
-            log.warning("Telegram API rejected method=%s elapsed=%.2fs: %s", method, elapsed, result.get("description"))
+            log.warning("Telegram API rejected method=%s elapsed=%.2fs error_code=%s", method, elapsed, result.get("error_code"))
         return result
     except Exception as exc:
         log.error("Telegram API transport error for %s after %.2fs: %s", method, time.monotonic() - started, str(exc).replace(BOT_TOKEN, "[REDACTED]"))
@@ -1580,7 +1580,7 @@ def handle_join_request(update):
     chat_title = str(chat.get("title") or chat.get("username") or chat_id)
     chat_type = str(chat.get("type") or "unknown")
     if not chat_id or not user_id:
-        log.error("Received malformed chat_join_request: %s", update)
+        log.error("Received malformed chat_join_request: update_id=%s", update.get("update_id"))
         return
 
     log.info(
