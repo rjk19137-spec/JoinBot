@@ -105,7 +105,12 @@ def tg(method, payload=None, timeout=35):
         if method != "getUpdates" and elapsed >= 2.5:
             log.warning("Slow Telegram API call: method=%s elapsed=%.2fs ok=%s", method, elapsed, result.get("ok"))
         if not result.get("ok"):
-            log.warning("Telegram API rejected method=%s elapsed=%.2fs error_code=%s", method, elapsed, result.get("error_code"))
+            description = str(result.get("description") or "Unknown Telegram API error")
+            description = description.replace(BOT_TOKEN, "[REDACTED]")
+            log.warning(
+                "Telegram API rejected method=%s elapsed=%.2fs error_code=%s description=%s",
+                method, elapsed, result.get("error_code"), description,
+            )
         return result
     except Exception as exc:
         log.error("Telegram API transport error for %s after %.2fs: %s", method, time.monotonic() - started, str(exc).replace(BOT_TOKEN, "[REDACTED]"))
@@ -1269,6 +1274,7 @@ def _send_owner_commands_panel(chat_id, user_id):
     previous_message_id = owner_commands_panels.get(int(user_id))
     panel_text = (
         "<i>✦ <b>ᴏᴡɴᴇʀ ᴄᴏᴍᴍᴀɴᴅs</b>\n\n"
+        "<b>/start</b> — Start the Adventure ✨\n"
         "<b>/setstart</b> — Configure the Start message\n"
         "<b>/default</b> — Restore built-in Start defaults\n"
         "<b>/joinmessage</b> — Configure the approval message\n"
@@ -1301,7 +1307,13 @@ def handle_admin_message(message):
     if command == "/start":
         if is_global_admin(user_id):
             _cancel_start_setup(user_id)
-        _send_saved_start(chat_id, user)
+        start_result = _send_saved_start(chat_id, user)
+        if not start_result or not start_result.get("ok"):
+            log.error(
+                "Start reply failed for private chat: error_code=%s description=%s",
+                (start_result or {}).get("error_code"),
+                str((start_result or {}).get("description") or "No Telegram API result").replace(BOT_TOKEN, "[REDACTED]"),
+            )
         threading.Thread(
             target=_record_start_activity,
             args=(user_id,),
