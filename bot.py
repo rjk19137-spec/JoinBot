@@ -1304,6 +1304,19 @@ def handle_admin_message(message):
         return
     text = str(message.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
+
+    # Every owner command starts with a brand-new command panel. Only after
+    # Telegram confirms the new panel was sent do we remove the command message
+    # and the previous panel; the command's own action then runs below.
+    owner_commands = {
+        "/start", "/setstart", "/default", "/joinmessage",
+        "/empty", "/broadcast", "/stats", "/cancel", "/commands",
+    }
+    if is_global_admin(user_id) and command in owner_commands:
+        panel_result = _send_owner_commands_panel(chat_id, user_id)
+        if panel_result and panel_result.get("ok"):
+            _delete_user_input(message)
+
     if command == "/start":
         if is_global_admin(user_id):
             _cancel_start_setup(user_id)
@@ -1330,8 +1343,6 @@ def handle_admin_message(message):
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         broadcast_pending.discard(user_id)
-        _send_owner_commands_panel(chat_id, user_id)
-        _delete_user_input(message)
         return
     if command == "/setstart":
         _migrate_legacy_start_settings()
