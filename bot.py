@@ -1324,7 +1324,12 @@ def send_text(chat_id, text, **kwargs):
     # messages that already use Telegram HTML or formatting entities.
     if "parse_mode" not in kwargs and not kwargs.get("entities"):
         import html
-        text = "<i>" + html.escape(str(text or "")) + "</i>"
+        plain = str(text or "")
+        lowered = plain.lower()
+        is_success = any(word in lowered for word in ("successfully", " successfully", "saved", "restored", "updated", "removed", "added", "enabled", "disabled"))
+        if is_success and not any(mark in plain for mark in ("✨", "✅", "🎉")) and not any(word in lowered for word in ("could not", "failed", "error", "unavailable")):
+            plain = "✨ " + plain
+        text = "<i>" + html.escape(plain) + "</i>"
         kwargs["parse_mode"] = "HTML"
     payload = {"chat_id": int(chat_id), "text": text}
     payload.update(kwargs)
