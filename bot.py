@@ -980,39 +980,35 @@ def _edit_start_panel(chat_id, message_id, page="main"):
 
 
 def _start_prompt_text(kind, slot=None, step=None):
-    variables = ("\n\n<b>Available variables</b>\n<code>{user_name}</code>\n"
-                 "<code>{mention}</code>\n<code>{bot_name}</code>\n<code>{bot_mention}</code>")
+    variables = (
+        "\n\n<b>Available variables</b>\n"
+        "<code>{user_name}</code> — your Telegram display name\n"
+        "<code>{mention}</code> — your clickable Telegram mention\n"
+        "<code>{bot_name}</code> — the bot's display name\n"
+        "<code>{bot_mention}</code> — the bot's clickable profile link"
+    )
     if kind == "caption":
-        return "<i>Send the new Start caption as a text message (maximum 1,024 characters).</i>" + variables
+        return "<i>Send The New Caption text.</i>" + variables
     if kind == "media":
-        return "<i>Send the media file for the Start message now.</i>"
+        return "<i>Only GIFs and images are supported. Send the new start media here.</i>"
     if step == "url":
-        return f"<i>Button {slot} text saved. Now send its full http:// or https:// URL.</i>"
-    return f"<i>Send the text for Button {slot}.</i>"
+        return f"<i>Now send the URL for Start Message Button {slot}.</i>"
+    return f"<i>Send text for Start Message Button {slot}.</i>"
 
 
 def _edit_start_setup_prompt(setup, text):
-    """Keep validation errors and prompts inside the one editable settings panel."""
+    """Keep prompts in the existing settings panel with fixed page-specific Back routes."""
+    page = {"caption": "caption", "media": "media", "button": "buttons"}.get(setup.get("kind"), "main")
     return tg("editMessageText", {
         "chat_id": int(setup["chat_id"]), "message_id": int(setup["message_id"]),
         "text": text, "parse_mode": "HTML", "disable_web_page_preview": True,
-        "reply_markup": {"inline_keyboard": [[{"text": "ᴄᴀɴᴄᴇʟ", "callback_data": "startcfg:main"}]]},
+        "reply_markup": {"inline_keyboard": [[{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": f"startcfg:{page}"}]]},
     })
 
 
 def _clear_start_setup(user_id):
-    state = start_setup_pending.pop(int(user_id), None)
-    if state and state.get("kind") == "button":
-        slot = int(state.get("slot") or 0)
-        if 1 <= slot <= 4:
-            buttons = list(_start_button_records())
-            while len(buttons) < 4:
-                buttons.append({})
-            current = buttons[slot - 1] if isinstance(buttons[slot - 1], dict) else {}
-            # Remove an unfinished text-only draft when its URL step is cancelled.
-            if not current.get("enabled") or not current.get("url"):
-                buttons[slot - 1] = {}
-                _replace_settings_document("start_buttons", {"buttons": buttons})
+    # Pending input is memory-only. Incomplete button text is never written to MongoDB.
+    start_setup_pending.pop(int(user_id), None)
 
 
 def _cancel_start_setup(user_id):
@@ -1032,10 +1028,21 @@ def _save_start_button(slot, value):
     buttons = list(_start_button_records())
     while len(buttons) < 4:
         buttons.append({})
-    if value.get("text"):
-        value["text"] = _small_caps(value["text"])
     buttons[slot - 1] = value
+    if not any(_start_button_enabled(item) for item in buttons):
+        return _delete_start_button_settings()
     return _replace_settings_document("start_buttons", {"buttons": buttons})
+
+
+def _delete_start_button_settings():
+    if not mongo_ready:
+        return False
+    try:
+        mongo_db.settings.delete_one({"_id": "start_buttons"})
+        return True
+    except Exception:
+        log.exception("Could not remove Start button settings")
+        return False
 
 
 def _remove_gridfs_media(doc):
@@ -1075,20 +1082,113 @@ def _with_about_button(reply_markup, callback_data="about:open"):
 
 
 def _about_page_keyboard(callback_data="about:back"):
-    """Show only the Back button while an About page is open."""
-    return {
-        "inline_keyboard": [[{
-            "text": "ʙᴀᴄᴋ",
-            "callback_data": callback_data
-        }]]
-    }
+    """Show only the stateless Back button while an About page is open."""
+    return {"inline_keyboard": [[{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": callback_data}]]}
+
+
+def _about_enabled():
+    record = _db_get("about_enabled")
+    return bool(record.get("enabled", True)) if record else True
+
+
+def _start_button_enabled(item):
+    return bool(isinstance(item, dict) and item.get("enabled") and item.get("url") and item.get("text"))
+
+
+def _start_button_keyboard():
+    buttons = _start_button_records()
+    rows = []
+    for base in (0, 2):
+        row = []
+        for index in range(base, base + 2):
+            item = buttons[index] if index < len(buttons) else {}
+            if _start_button_enabled(item):
+                row.append({"text": str(item.get("text") or ""), "url": str(item.get("url") or "")})
+        if row:
+            rows.append(row)
+    if _about_enabled():
+        rows.append([{"text": "ᴀʙᴏᴜᴛ", "callback_data": "about:open"}])
+    return {"inline_keyboard": rows}
+
+
+def _start_settings_keyboard(page="main"):
+    caption, media, buttons = _start_caption_record(), _start_media_record(), _start_button_records()
+    if page == "caption":
+        add_label = "ᴇᴅɪᴛ" if caption and caption.get("text") is not None else "✚ ᴀᴅᴅ"
+        return {"inline_keyboard": [
+            [{"text": add_label, "callback_data": "startcfg:caption_edit"},
+             {"text": "sᴇᴇ", "callback_data": "startcfg:caption_show"}],
+            [{"text": "ᴅᴇғᴀᴜʟᴛ", "callback_data": "startcfg:caption_default"}],
+            [{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "startcfg:main"}],
+        ]}
+    if page == "media":
+        row = [{"text": "✚ ᴀᴅᴅ", "callback_data": "startcfg:media_edit"}]
+        if media and media.get("content_type"):
+            row.append({"text": "ʀᴇᴍᴏᴠᴇ", "callback_data": "startcfg:media_remove"})
+        return {"inline_keyboard": [row, [{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "startcfg:main"}]]}
+    if page == "buttons":
+        rows = []
+        for base in (0, 2):
+            row = []
+            for index in range(base, base + 2):
+                item = buttons[index] if index < len(buttons) else {}
+                enabled = _start_button_enabled(item)
+                state = "ᴏɴ ✅" if enabled else "ᴏғғ ❌"
+                row.append({"text": f"{index + 1} {state}", "callback_data": f"startcfg:button:{index + 1}"})
+            rows.append(row)
+        rows.append([{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "startcfg:main"}])
+        return {"inline_keyboard": rows}
+    about_label = "ᴀʙᴏᴜᴛ"
+    return {"inline_keyboard": [
+        [{"text": "ᴄᴀᴘᴛɪᴏɴ", "callback_data": "startcfg:caption"},
+         {"text": "ᴍᴇᴅɪᴀ", "callback_data": "startcfg:media"}],
+        [{"text": "ʙᴜᴛᴛᴏɴs", "callback_data": "startcfg:buttons"},
+         {"text": about_label, "callback_data": "startcfg:about_toggle"}],
+    ]}
+
+
+def _start_panel_text(page="main", notice=None):
+    import html
+    caption, media, buttons = _start_caption_record(), _start_media_record(), _start_button_records()
+    caption_state = "Added ✅" if caption and caption.get("text") is not None else "Default ✨"
+    media_state = "Added ✅" if media and media.get("content_type") else "None ❌"
+    if page == "caption":
+        body = ("<b><u>CAPTION</u></b>\n\n"
+                "<i>Customize your bot's start message Caption.</i>")
+    elif page == "media":
+        body = ("<b><u>MEDIA</u></b>\n\n"
+                "<i>Include an image or GIF with your start message.</i>")
+    elif page == "buttons":
+        states = []
+        for index in range(4):
+            item = buttons[index] if index < len(buttons) else {}
+            state = "ON ✅" if _start_button_enabled(item) else "OFF ❌"
+            states.append(f"<i>Button {index + 1}: <b><i>{state}</i></b></i>")
+        body = ("<b><u>START BUTTONS</u></b>\n\n"
+                "<i>Customize buttons shown with your start message.</i>\n\n" + "\n".join(states))
+    else:
+        about_state = "Enabled ✅" if _about_enabled() else "Disabled ❌"
+        body = ("<b><u>START MESSAGE</u></b>\n\n"
+                "<i>Customize your bot's start message using the following options.</i>\n\n"
+                f"<i>Caption: <b><i>{caption_state}</i></b></i>\n"
+                f"<i>Media: <b><i>{media_state}</i></b></i>\n"
+                f"<i>About: <b><i>{about_state}</i></b></i>")
+    return (f"<i>{html.escape(notice)}</i>\n\n" if notice else "") + body
+
+
+def _edit_start_panel(chat_id, message_id, page="main", notice=None):
+    return tg("editMessageText", {
+        "chat_id": int(chat_id), "message_id": int(message_id),
+        "text": _start_panel_text(page, notice), "parse_mode": "HTML",
+        "reply_markup": _start_settings_keyboard(page), "disable_web_page_preview": True,
+    })
 
 
 def _start_keyboard_for_edit(callback_data="about:open"):
-    """Rebuild current Start buttons; About navigation has no database state."""
+    """Rebuild the exact current Start keyboard and replace only its final About callback."""
     rows = [list(row) for row in _start_button_keyboard().get("inline_keyboard", [])]
-    if rows and rows[0] and rows[0][0].get("callback_data") == "about:open":
-        rows[0][0]["callback_data"] = callback_data
+    if rows and rows[-1] and rows[-1][0].get("callback_data") == "about:open":
+        rows[-1][0]["callback_data"] = callback_data
     return {"inline_keyboard": rows}
 
 
