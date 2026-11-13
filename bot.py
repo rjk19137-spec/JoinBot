@@ -628,7 +628,7 @@ def _download_and_store_media(file_id, content_type):
         )
         return str(stored_id)
     except Exception:
-        log.exception("Could not store message media in MongoDB")
+        log.error("Could not store message media in MongoDB (media transfer failed)")
         return None
 
 
@@ -672,7 +672,7 @@ def _send_stored_media(method, payload, media_id):
             log.error("Telegram %s failed for stored media: %s", method, result.get("description"))
         return result
     except Exception as exc:
-        log.exception("Could not send MongoDB-stored media")
+        log.error("Could not send MongoDB-stored media (media transfer failed)")
         return {"ok": False, "description": str(exc)}
 
 
@@ -779,17 +779,44 @@ def _message_metadata(message):
 
 
 def _start_caption_record():
-    return _db_get("start_caption")
+    saved = _db_get("start_caption")
+    if saved is not None:
+        return saved
+    legacy = _db_get("start_message")
+    if not legacy:
+        return None
+    if legacy.get("content_type") == "text":
+        return {"text": legacy.get("text"), "entities": legacy.get("entities") or []}
+    if legacy.get("caption") is not None:
+        return {"text": legacy.get("caption"), "entities": legacy.get("caption_entities") or []}
+    return None
 
 
 def _start_media_record():
-    return _db_get("start_media")
+    saved = _db_get("start_media")
+    if saved is not None:
+        return saved
+    legacy = _db_get("start_message")
+    if legacy and legacy.get("content_type") not in (None, "text"):
+        return legacy
+    return None
 
 
 def _start_button_records():
-    doc = _db_get("start_buttons") or {}
-    value = doc.get("buttons") or []
-    return value if isinstance(value, list) else []
+    doc = _db_get("start_buttons")
+    if doc is not None:
+        value = doc.get("buttons") or []
+        return value if isinstance(value, list) else []
+    legacy = _db_get("start_message") or {}
+    markup = legacy.get("reply_markup") or {}
+    values = []
+    for row in markup.get("inline_keyboard") or []:
+        for button in row:
+            if isinstance(button, dict) and button.get("url"):
+                values.append({"text": button.get("text") or "Open", "url": button["url"], "enabled": True})
+            if len(values) == 4:
+                return values
+    return values
 
 
 def _start_button_keyboard():
@@ -1073,7 +1100,7 @@ def _send_saved_start(chat_id, user):
                 return result
             log.error("Default Start image send failed: %s", result.get("description"))
         except Exception:
-            log.exception("Default Start image send failed; falling back to text")
+            log.error("Default Start image send failed; falling back to text")
     if parse_mode:
         return send_text(chat_id, caption, parse_mode="HTML", disable_web_page_preview=True, reply_markup=keyboard)
     return tg("sendMessage", {"chat_id": int(chat_id), "text": caption, "entities": entities or [],
@@ -1104,6 +1131,8 @@ def handle_admin_message(message):
     text = str(message.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
     if command == "/start":
+        if is_global_admin(user_id):
+            _clear_start_setup(user_id)
         _send_saved_start(chat_id, user)
         threading.Thread(
             target=_record_start_activity,
@@ -1125,6 +1154,7 @@ def handle_admin_message(message):
                   reply_markup=_start_settings_keyboard("main"), disable_web_page_preview=True)
         return
     if command == "/default":
+        _clear_start_setup(user_id)
         with startmessage_lock:
             startmessage_pending.discard(user_id)
         with joinmessage_lock:
@@ -1163,6 +1193,7 @@ def handle_admin_message(message):
         send_text(chat_id, "\n".join(lines), parse_mode="HTML")
         return
     if command == "/joinmessage":
+        _clear_start_setup(user_id)
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         with startmessage_lock:
@@ -1193,6 +1224,7 @@ def handle_admin_message(message):
         send_text(chat_id, "Cancelled. No changes were made.")
         return
     if command == "/empty":
+        _clear_start_setup(user_id)
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         with startmessage_lock:
@@ -1204,6 +1236,7 @@ def handle_admin_message(message):
             send_text(chat_id, "Could not disable it. Check that MONGODB_URI is configured and MongoDB is reachable.")
         return
     if command == "/broadcast":
+        _clear_start_setup(user_id)
         with startmessage_lock:
             startmessage_pending.discard(user_id)
         with joinmessage_lock:
@@ -1479,9 +1512,12 @@ def handle_callback_query(callback):
         elif action == "caption_show":
             import html
             import re
-            current = (_start_caption_record() or {}).get("text")
+            caption_record = _start_caption_record() or {}
+            current = caption_record.get("text")
             if current is None:
-                current = DEFAULT_START
+                current = _replace_vars_html(DEFAULT_START, user)
+            else:
+                current, _ = _replace_vars_with_entities(current, caption_record.get("entities") or [], user, None)
             visible = html.unescape(re.sub(r"</?[^>]+>", "", str(current)))
             if len(visible) > 200:
                 visible = visible[:197] + "..."
