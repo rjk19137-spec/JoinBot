@@ -801,17 +801,43 @@ def _message_metadata(message):
 
 
 def _start_caption_record():
-    return _db_get("start_caption")
+    saved = _db_get("start_caption")
+    if saved is not None or legacy_start_migration_checked:
+        return saved
+    legacy = _db_get("start_message")
+    if not legacy:
+        return None
+    if legacy.get("content_type") == "text":
+        return {"text": legacy.get("text"), "entities": legacy.get("entities") or []}
+    if legacy.get("caption") is not None:
+        return {"text": legacy.get("caption"), "entities": legacy.get("caption_entities") or []}
+    return None
 
 
 def _start_media_record():
-    return _db_get("start_media")
+    saved = _db_get("start_media")
+    if saved is not None or legacy_start_migration_checked:
+        return saved
+    legacy = _db_get("start_message")
+    return legacy if legacy and legacy.get("content_type") not in (None, "text") else None
 
 
 def _start_button_records():
-    doc = _db_get("start_buttons") or {}
-    value = doc.get("buttons") or []
-    return value if isinstance(value, list) else []
+    doc = _db_get("start_buttons")
+    if doc is not None:
+        value = doc.get("buttons") or []
+        return value if isinstance(value, list) else []
+    if legacy_start_migration_checked:
+        return []
+    legacy = _db_get("start_message") or {}
+    values = []
+    for row in (legacy.get("reply_markup") or {}).get("inline_keyboard") or []:
+        for button in row:
+            if isinstance(button, dict) and button.get("url"):
+                values.append({"text": button.get("text") or "Open", "url": button["url"], "enabled": True})
+            if len(values) == 4:
+                return values
+    return values
 
 
 def _migrate_legacy_start_settings():
