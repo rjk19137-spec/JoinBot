@@ -38,14 +38,21 @@ for _handler in logging.getLogger().handlers:
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
 DEFAULT_START = "✦ <b>𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐉𝐎𝐈𝐍 𝐁𝐎𝐓</b> ✦\n\n<i>Hello</i> <i>{mention}</i>,\n\n⚡ <b>Approve join requests effortlessly with {bot_mention}.</b>\n\n<b>What can I do?</b>\nI automatically approve join requests.\nJust make me an admin of your channel and grant me the required permissions."
-ADMIN_IDS = set()
-for key in ("ADMIN_IDS", "ADMIN_IDS_2", "ADMIN_IDS_3", "ADMIN_ID"):
-    for part in os.environ.get(key, "").replace(";", ",").split(","):
-        try:
-            if part.strip():
-                ADMIN_IDS.add(int(part.strip()))
-        except ValueError:
-            log.warning("Ignoring invalid admin ID in %s", key)
+# OWNER_IDS accepts any number of comma-separated Telegram user IDs.
+# ADMIN_IDS and legacy numbered variants are intentionally not read.
+OWNER_IDS = set()
+for part in os.environ.get("OWNER_IDS", "").split(","):
+    value = part.strip()
+    if not value:
+        continue
+    try:
+        OWNER_IDS.add(int(value))
+    except ValueError:
+        log.warning("Ignoring invalid Telegram owner ID in OWNER_IDS: %r", value)
+
+# Keep the internal name used throughout the bot while sourcing it only
+# from OWNER_IDS, so every owner check and command scope uses the same set.
+ADMIN_IDS = OWNER_IDS
 
 app = Flask(__name__)
 offset = 0
