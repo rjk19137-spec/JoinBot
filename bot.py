@@ -1351,7 +1351,7 @@ def handle_admin_message(message):
     # Telegram confirms the new panel was sent do we remove the command message
     # and the previous panel; the command's own action then runs below.
     owner_commands = {
-        "/start", "/setstart", "/default", "/joinmessage",
+        "/setstart", "/default", "/joinmessage",
         "/empty", "/broadcast", "/stats", "/cancel", "/commands",
     }
     if is_global_admin(user_id) and command in owner_commands:
@@ -1369,6 +1369,8 @@ def handle_admin_message(message):
                 (start_result or {}).get("error_code"),
                 str((start_result or {}).get("description") or "No Telegram API result").replace(BOT_TOKEN, "[REDACTED]"),
             )
+        elif is_global_admin(user_id):
+            _delete_user_input(message)
         threading.Thread(
             target=_record_start_activity,
             args=(user_id,),
