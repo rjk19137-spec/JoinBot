@@ -1476,8 +1476,14 @@ def handle_admin_message(message):
                 _edit_start_setup_prompt(setup, "<i>Could not save the caption. Please try again.</i>" + _start_prompt_text("caption"))
             return
         if kind == "media":
-            media_keys = ("photo", "animation")
-            if not any(message.get(key) for key in media_keys):
+            document = message.get("document") or {}
+            document_name = str(document.get("file_name") or "").lower()
+            is_gif_document = (
+                str(document.get("mime_type") or "").lower() == "image/gif"
+                or document_name.endswith(".gif")
+            )
+            supported_media = bool(message.get("photo") or message.get("animation") or is_gif_document)
+            if not supported_media:
                 _delete_user_input(message)
                 _edit_start_setup_prompt(setup, "<i>Only GIFs and images are supported. Send the new start media here.</i>")
                 return
