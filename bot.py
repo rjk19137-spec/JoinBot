@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import requests
+from requests.adapters import HTTPAdapter
 from bson import ObjectId
 from gridfs import GridFSBucket
 from pymongo import MongoClient
@@ -17,6 +18,8 @@ from flask import Flask, jsonify, request
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("joinbot")
 telegram_http = requests.Session()
+# Reuse a larger keep-alive connection pool for concurrent Telegram API/media requests.
+telegram_http.mount("https://", HTTPAdapter(pool_connections=20, pool_maxsize=50))
 
 
 class _SecretRedactingFormatter(logging.Formatter):
@@ -1347,14 +1350,9 @@ def handle_admin_message(message):
     text = str(message.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
 
-    # Every owner command starts with a brand-new command panel. Only after
-    # Telegram confirms the new panel was sent do we remove the command message
-    # and the previous panel; the command's own action then runs below.
-    owner_commands = {
-        "/setstart", "/default", "/joinmessage",
-        "/empty", "/broadcast", "/stats", "/cancel", "/commands",
-    }
-    if is_global_admin(user_id) and command in owner_commands:
+    # The owner command panel is shown only when explicitly requested.
+    # Other commands must run their own UI without an extra panel message.
+    if is_global_admin(user_id) and command == "/commands":
         panel_result = _send_owner_commands_panel(chat_id, user_id)
         if panel_result and panel_result.get("ok"):
             _delete_user_input(message)
