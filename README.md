@@ -11,16 +11,18 @@ Telegram join-request automation bot.
 ## Commands
 
 **Available to everyone**
-- `/start`: shows the configured welcome media, caption, and inline buttons.
+- `/start`: Start The Adventure ✨ — shows the configured welcome media, caption, and inline buttons. This is the only command exposed in the public command menu.
 
-**Owner commands**
-- `/commands`: opens a fresh owner command panel and replaces the previous panel in the current process.\n- `/setstart`: opens the editable Start settings panel.
-- `/default`: restores all built-in Start values and removes manually saved Start caption, media, and button settings.
-- `/joinmessage`: opens Join Message settings to set, preview, or remove the post sent after successful join-request approval.
-- `/empty`: removes the saved Join Message only; it does not clear the Start post.
-- `/stats`: shows live counters, registered users, and service uptime.
-- `/broadcast`: copies the next message to all registered users, preserving Telegram formatting, media, GIFs, and inline buttons. Broadcast content is not stored.
-- `/cancel`: cancels an active message setup.
+**Owner commands (priority order)**
+1. `/start`: Start The Adventure ✨.
+2. `/setstart`: opens the editable Start settings panel.
+3. `/default`: restores all built-in Start values and removes manually saved Start caption, media, and button settings.
+4. `/joinmessage`: opens Join Message settings to set, preview, or remove the post sent after successful join-request approval.
+5. `/empty`: removes the saved Join Message only; it does not clear the Start post.
+6. `/broadcast`: copies the next message to all registered users, preserving Telegram formatting, media, GIFs, and inline buttons. Broadcast content is not stored.
+7. `/stats`: shows live counters, registered users, and service uptime.
+8. `/cancel`: cancels an active message setup.
+9. `/commands`: opens or refreshes the owner command panel.
 
 
 ## Message variables
