@@ -877,7 +877,18 @@ def _start_prompt_text(kind, slot=None, step=None):
 
 
 def _clear_start_setup(user_id):
-    start_setup_pending.pop(int(user_id), None)
+    state = start_setup_pending.pop(int(user_id), None)
+    if state and state.get("kind") == "button":
+        slot = int(state.get("slot") or 0)
+        if 1 <= slot <= 4:
+            buttons = list(_start_button_records())
+            while len(buttons) < 4:
+                buttons.append({})
+            current = buttons[slot - 1] if isinstance(buttons[slot - 1], dict) else {}
+            # Remove an unfinished text-only draft when its URL step is cancelled.
+            if not current.get("enabled") or not current.get("url"):
+                buttons[slot - 1] = {}
+                _replace_settings_document("start_buttons", {"buttons": buttons})
 
 
 def _delete_user_input(message):
@@ -1478,8 +1489,13 @@ def handle_callback_query(callback):
                 "text": visible or "The caption is empty.", "show_alert": True})
         elif action == "caption_default":
             if mongo_ready:
-                mongo_db.settings.delete_one({"_id": "start_caption"})
-                _edit_start_panel(chat_id, message_id, "caption")
+                try:
+                    mongo_db.settings.delete_one({"_id": "start_caption"})
+                    _edit_start_panel(chat_id, message_id, "caption")
+                except Exception:
+                    log.exception("Could not restore the default Start caption")
+                    tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
+                        "text": "Could not restore the default caption.", "show_alert": True})
         elif action == "media_edit":
             start_setup_pending[user_id] = {"kind": "media", "chat_id": chat_id, "message_id": message_id}
             tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
@@ -1488,10 +1504,15 @@ def handle_callback_query(callback):
         elif action == "media_remove":
             old_media = _start_media_record()
             if mongo_ready:
-                mongo_db.settings.delete_one({"_id": "start_media"})
-                _remove_gridfs_media(old_media)
-                _clear_start_setup(user_id)
-                _edit_start_panel(chat_id, message_id, "media")
+                try:
+                    mongo_db.settings.delete_one({"_id": "start_media"})
+                    _remove_gridfs_media(old_media)
+                    _clear_start_setup(user_id)
+                    _edit_start_panel(chat_id, message_id, "media")
+                except Exception:
+                    log.exception("Could not remove custom Start media")
+                    tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
+                        "text": "Could not remove the media. Please try again.", "show_alert": True})
         elif action.startswith("button:"):
             slot = int(action.split(":", 1)[1])
             if not 1 <= slot <= 4:
@@ -1502,9 +1523,12 @@ def handle_callback_query(callback):
             current = buttons[slot - 1] if isinstance(buttons[slot - 1], dict) else {}
             if current.get("enabled") and current.get("url"):
                 buttons[slot - 1] = {}
-                _replace_settings_document("start_buttons", {"buttons": buttons})
-                _clear_start_setup(user_id)
-                _edit_start_panel(chat_id, message_id, "main")
+                if _replace_settings_document("start_buttons", {"buttons": buttons}):
+                    _clear_start_setup(user_id)
+                    _edit_start_panel(chat_id, message_id, "main")
+                else:
+                    tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
+                        "text": "Could not update this button. Please try again.", "show_alert": True})
             else:
                 start_setup_pending[user_id] = {"kind": "button", "step": "text", "slot": slot,
                                                 "chat_id": chat_id, "message_id": message_id}
