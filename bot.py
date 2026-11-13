@@ -1332,7 +1332,8 @@ def handle_admin_message(message):
         previous_panel = start_settings_panels.get(int(user_id))
         if previous_panel:
             edited = _edit_start_panel(chat_id, previous_panel, "main")
-            if edited and edited.get("ok"):
+            edit_error = str((edited or {}).get("description") or "").lower()
+            if edited and (edited.get("ok") or "message is not modified" in edit_error):
                 _delete_user_input(message)
                 return
         sent_panel = send_text(chat_id, _start_panel_text("main"), parse_mode="HTML",
