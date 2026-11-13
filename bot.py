@@ -1786,9 +1786,7 @@ def handle_callback_query(callback):
                     "text": "Could not update About availability.", "show_alert": True})
         elif action == "caption_edit":
             start_setup_pending[user_id] = {"kind": "caption", "chat_id": chat_id, "message_id": message_id}
-            tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
-                "text": _start_prompt_text("caption"), "parse_mode": "HTML", "disable_web_page_preview": True,
-                "reply_markup": {"inline_keyboard": [[{"text": "ᴄᴀɴᴄᴇʟ", "callback_data": "startcfg:main"}]]}})
+            _edit_start_setup_prompt(start_setup_pending[user_id], _start_prompt_text("caption"))
         elif action == "caption_show":
             import html
             import re
@@ -1817,6 +1815,9 @@ def handle_callback_query(callback):
                     log.exception("Could not restore the default Start caption")
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
                         "text": "Could not restore the default caption.", "show_alert": True})
+            else:
+                tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
+                    "text": "Could not restore the default caption. Database unavailable.", "show_alert": True})
         elif action == "media_edit":
             start_setup_pending[user_id] = {"kind": "media", "chat_id": chat_id, "message_id": message_id}
             _edit_start_setup_prompt(start_setup_pending[user_id], _start_prompt_text("media"))
@@ -1834,6 +1835,9 @@ def handle_callback_query(callback):
                     log.exception("Could not remove custom Start media")
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
                         "text": "Could not remove the media. Please try again.", "show_alert": True})
+            else:
+                tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
+                    "text": "Could not remove the media. Database unavailable.", "show_alert": True})
         elif action.startswith("button:"):
             slot = int(action.split(":", 1)[1])
             if not 1 <= slot <= 4:
