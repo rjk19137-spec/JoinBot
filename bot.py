@@ -800,6 +800,24 @@ def _message_metadata(message):
     return metadata
 
 
+_SMALL_CAPS_TRANSLATION = str.maketrans({
+    "a": "ᴀ", "b": "ʙ", "c": "ᴄ", "d": "ᴅ", "e": "ᴇ", "f": "ꜰ",
+    "g": "ɢ", "h": "ʜ", "i": "ɪ", "j": "ᴊ", "k": "ᴋ", "l": "ʟ",
+    "m": "ᴍ", "n": "ɴ", "o": "ᴏ", "p": "ᴘ", "q": "ꞯ", "r": "ʀ",
+    "s": "ꜱ", "t": "ᴛ", "u": "ᴜ", "v": "ᴠ", "w": "ᴡ", "x": "x",
+    "y": "ʏ", "z": "ᴢ",
+    "A": "ᴀ", "B": "ʙ", "C": "ᴄ", "D": "ᴅ", "E": "ᴇ", "F": "ꜰ",
+    "G": "ɢ", "H": "ʜ", "I": "ɪ", "J": "ᴊ", "K": "ᴋ", "L": "ʟ",
+    "M": "ᴍ", "N": "ɴ", "O": "ᴏ", "P": "ᴘ", "Q": "ꞯ", "R": "ʀ",
+    "S": "ꜱ", "T": "ᴛ", "U": "ᴜ", "V": "ᴠ", "W": "ᴡ", "X": "x",
+    "Y": "ʏ", "Z": "ᴢ",
+})
+
+
+def _small_caps(value):
+    return str(value or "").translate(_SMALL_CAPS_TRANSLATION)
+
+
 def _start_caption_record():
     saved = _db_get("start_caption")
     if saved is not None or legacy_start_migration_checked:
@@ -896,7 +914,7 @@ def _start_button_keyboard():
         for index in range(base, base + 2):
             item = buttons[index] if index < len(buttons) and isinstance(buttons[index], dict) else {}
             if item.get("enabled") and item.get("text") and item.get("url"):
-                row.append({"text": str(item["text"]), "url": str(item["url"])})
+                row.append({"text": _small_caps(item["text"]), "url": str(item["url"])})
         if row:
             rows.append(row)
     rows.append([{"text": "ᴀʙᴏᴜᴛ", "callback_data": "about:open"}])
@@ -945,7 +963,7 @@ def _start_panel_text(page="main"):
     for index in range(4):
         item = buttons[index] if index < len(buttons) and isinstance(buttons[index], dict) else {}
         enabled = bool(item.get("enabled") and item.get("url"))
-        states.append(f"<i>Button {index + 1}: <b><i>{'🟢 ' + html.escape(str(item.get('text'))) if enabled else '🔴 Disabled'}</i></b></i>")
+        states.append(f"<i>Button {index + 1}: <b><i>{'🟢 ' + html.escape(_small_caps(item.get("text"))) if enabled else '🔴 Disabled'}</i></b></i>")
     return ("<i>✦ <b><i>sᴛᴀʀᴛ ᴍᴇssᴀɢᴇ sᴇᴛᴛɪɴɢs</i></b>\n\n"
             f"<i>Caption: <b><i>{caption_state}</i></b></i>\n<i>Media: <b><i>{media_state}</i></b></i>\n\n"
             "<b><i>ʙᴜᴛᴛᴏɴ sᴛᴀᴛᴜs</i></b>\n" + "\n".join(states) +
@@ -1013,6 +1031,8 @@ def _save_start_button(slot, value):
     buttons = list(_start_button_records())
     while len(buttons) < 4:
         buttons.append({})
+    if value.get("text"):
+        value["text"] = _small_caps(value["text"])
     buttons[slot - 1] = value
     return _replace_settings_document("start_buttons", {"buttons": buttons})
 
@@ -1410,7 +1430,7 @@ def handle_admin_message(message):
                 _delete_user_input(message)
                 _edit_start_setup_prompt(setup, "<i>Could not save the button text. Please try again.</i>")
                 return
-            setup["step"], setup["button_text"] = "url", value
+            setup["step"], setup["button_text"] = "url", _small_caps(value)
             _delete_user_input(message)
             _edit_start_setup_prompt(setup, _start_prompt_text("button", slot, "url"))
             return
