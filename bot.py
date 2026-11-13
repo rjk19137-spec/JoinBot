@@ -1623,7 +1623,7 @@ def handle_callback_query(callback):
             else:
                 current, _ = _replace_vars_with_entities(current, caption_record.get("entities") or [], user, None)
             visible = html.unescape(re.sub(r"</?[^>]+>", "", str(current)))
-            if len(visible) > 200:
+            if _utf16_len(visible) > 200:
                 visible = visible[:197]
                 while _utf16_len(visible) > 197:
                     visible = visible[:-1]
