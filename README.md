@@ -6,7 +6,7 @@ Telegram join-request automation bot.
 
 - `BOT_TOKEN`: Telegram bot token.
 - `MONGODB_URI`: MongoDB connection URI for saved messages and persistent statistics.
-- `ADMIN_IDS` and optionally `ADMIN_IDS_2`, `ADMIN_IDS_3`, `ADMIN_ID`: comma-separated Telegram user IDs allowed to use administrative commands.
+- `OWNER_IDS`: comma-separated Telegram user IDs allowed to use owner commands. Add any number of owner IDs in this single variable, separated by commas (for example: `123456789,987654321,555555555`). There is no configured owner-count limit. `ADMIN_IDS` and its legacy variants are not read.
 
 ## Commands
 
