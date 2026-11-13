@@ -318,7 +318,7 @@ def _record_start_activity(user_id):
 def _broadcast_message(source_chat_id, source_message_id, action_chat_id, source_message):
     """Copy the original Telegram message; do not persist broadcast content."""
     if not mongo_ready or users_collection is None:
-        return {"delivered": 0, "failed": 0, "total": 0, "error": "MongoDB is unavailable"}
+        return {"delivered": 0, "failed": 0, "total": 0, "error": "The database is temporarily unavailable"}
     delivered = failed = 0
     user_ids = get_registered_user_ids()
     total = len(user_ids)
@@ -1065,7 +1065,7 @@ def _edit_start_message_to_about(message, user):
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
     # Detect the Telegram message type from the message itself. About content
-    # always comes from DEFAULT_ABOUT in code, never from a database record.
+    # About copy always comes from about.py, never from a database record.
     keyboard = _about_page_keyboard()
     if message.get("text") is not None:
         return tg("editMessageText", {
@@ -1222,7 +1222,7 @@ def handle_admin_message(message):
             joinmessage_pending.discard(user_id)
         broadcast_pending.discard(user_id)
         if not mongo_ready:
-            send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI first.")
+            send_text(chat_id, "The database is temporarily unavailable. Please try again later.")
             return
         try:
             _migrate_legacy_start_settings()
@@ -1297,7 +1297,7 @@ def handle_admin_message(message):
         if clear_join_message():
             send_text(chat_id, "The saved join message has been disabled.")
         else:
-            send_text(chat_id, "Could not disable it. Check that MONGODB_URI is configured and MongoDB is reachable.")
+            send_text(chat_id, "Could not remove the saved Join Message. Please try again later.")
         return
     if command == "/broadcast":
         _cancel_start_setup(user_id)
@@ -1412,7 +1412,7 @@ def handle_admin_message(message):
         start_pending = user_id in startmessage_pending
     if start_pending:
         if not mongo_ready:
-            send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI in this JoinBot Render service.")
+            send_text(chat_id, "The database is temporarily unavailable. Please try again later.")
             return
         if not any(message.get(k) is not None for k in ("text", "photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker")):
             send_text(chat_id, "Please send a text or supported media message. Inline buttons and Telegram formatting will be saved.")
@@ -1434,7 +1434,7 @@ def handle_admin_message(message):
         return
     send_chat_action(chat_id, _action_for_message(message))
     if not mongo_ready:
-        send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI in this JoinBot Render service.")
+        send_text(chat_id, "The database is temporarily unavailable. Please try again later.")
         return
     if not _message_metadata_precheck(message):
         send_text(chat_id, "❌ Media save failed. Ensure the file is 10 MiB or smaller, then try again.")
