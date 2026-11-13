@@ -54,6 +54,7 @@ legacy_start_migration_checked = False
 broadcast_pending = set()
 owner_commands_panels = {}
 start_settings_panels = {}
+about_enabled_cache = None
 joinmessage_lock = threading.Lock()
 startmessage_lock = threading.Lock()
 started_at = time.time()
@@ -911,10 +912,10 @@ def _migrate_legacy_start_settings():
 def _start_prompt_text(kind, slot=None, step=None):
     variables = (
         "\n\n<i><b>Available variables</b>\n"
-        "<code>{user_name}</code> — your Telegram display name\n"
-        "<code>{mention}</code> — your clickable Telegram mention\n"
-        "<code>{bot_name}</code> — the bot's display name\n"
-        "<code>{bot_mention}</code> — the bot's clickable profile link</i>"
+        "<code>{user_name}</code> — <i>your Telegram display name</i>\n"
+        "<code>{mention}</code> — <i>your clickable Telegram mention</i>\n"
+        "<code>{bot_name}</code> — <i>the bot's display name</i>\n"
+        "<code>{bot_mention}</code> — <i>the bot's clickable profile link</i>"
     )
     if kind == "caption":
         return "<i>Send The New Caption text.</i>" + variables
@@ -1016,8 +1017,14 @@ def _about_page_keyboard(callback_data="about:back"):
 
 
 def _about_enabled():
+    global about_enabled_cache
+    if about_enabled_cache is not None:
+        return about_enabled_cache
+    if not mongo_ready:
+        return True
     record = _db_get("about_enabled")
-    return bool(record.get("enabled", True)) if record else True
+    about_enabled_cache = bool(record.get("enabled", True)) if record else True
+    return about_enabled_cache
 
 
 def _start_button_enabled(item):
@@ -1709,6 +1716,8 @@ def handle_callback_query(callback):
         elif action == "about_toggle":
             enabled = not _about_enabled()
             if _db_set("about_enabled", {"enabled": enabled}):
+                global about_enabled_cache
+                about_enabled_cache = enabled
                 _edit_start_panel(chat_id, message_id, "main")
                 tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
             else:
@@ -1863,10 +1872,7 @@ def process_update(update):
         pending_admin_message = start_pending or join_pending or user_id in broadcast_pending or user_id in start_setup_pending
         responds_to_message = (
             chat.get("type") == "private"
-            and (command == "/start" or (is_global_admin(user_id) and (
-                command in {"/commands", "/setstart", "/default", "/stats", "/joinmessage", "/cancel", "/empty", "/broadcast"}
-                or pending_admin_message
-            )))
+            and (command == "/start" or (is_global_admin(user_id) and pending_admin_message))
         )
         if responds_to_message:
             # Keep Telegram's native action visible throughout actual processing.
