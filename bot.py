@@ -16,6 +16,7 @@ from flask import Flask, jsonify, request
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("joinbot")
+telegram_http = requests.Session()
 
 
 class _SecretRedactingFormatter(logging.Formatter):
@@ -95,7 +96,7 @@ def tg(method, payload=None, timeout=35):
         return {"ok": False, "description": "BOT_TOKEN is not configured"}
     started = time.monotonic()
     try:
-        response = requests.post(
+        response = telegram_http.post(
             f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
             json=payload or {},
             timeout=timeout,
@@ -371,10 +372,29 @@ def _run_broadcast_in_background(source_chat_id, source_message_id, admin_chat_i
     )
 
 
+_START_SETTING_KEYS = {"start_caption", "start_media", "start_buttons", "about_enabled", "start_message"}
+_start_settings_cache = {"loaded_at": 0.0, "records": {}}
+
+
+def _invalidate_start_settings_cache():
+    _start_settings_cache["loaded_at"] = 0.0
+    _start_settings_cache["records"] = {}
+
+
 def _db_get(key):
     if not mongo_ready:
         return None
     try:
+        if key in _START_SETTING_KEYS:
+            now = time.monotonic()
+            if now - _start_settings_cache["loaded_at"] >= 1.0:
+                records = {
+                    item["_id"]: item
+                    for item in mongo_db.settings.find({"_id": {"$in": sorted(_START_SETTING_KEYS)}})
+                }
+                _start_settings_cache["records"] = records
+                _start_settings_cache["loaded_at"] = now
+            return _start_settings_cache["records"].get(key)
         return mongo_db.settings.find_one({"_id": key})
     except Exception:
         log.exception("MongoDB read failed for %s", key)
@@ -386,6 +406,8 @@ def _db_set(key, values):
         return False
     try:
         mongo_db.settings.update_one({"_id": key}, {"$set": values}, upsert=True)
+        if key in _START_SETTING_KEYS:
+            _invalidate_start_settings_cache()
         return True
     except Exception:
         log.exception("MongoDB write failed for %s", key)
@@ -398,6 +420,8 @@ def _replace_settings_document(key, values):
         return False
     try:
         mongo_db.settings.replace_one({"_id": key}, {"_id": key, **values}, upsert=True)
+        if key in _START_SETTING_KEYS:
+            _invalidate_start_settings_cache()
         return True
     except Exception:
         log.exception("MongoDB replacement failed for %s", key)
@@ -644,7 +668,7 @@ def _download_and_store_media(file_id, content_type):
         if reported_size is not None and int(reported_size) > MAX_MEDIA_BYTES:
             log.warning("Refusing %s media larger than 10 MiB (reported=%s bytes)", content_type, reported_size)
             return None
-        response = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=60)
+        response = telegram_http.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=60)
         response.raise_for_status()
         media_bytes = response.content
         if len(media_bytes) > MAX_MEDIA_BYTES:
@@ -696,7 +720,7 @@ def _send_stored_media(method, payload, media_id):
             elif value is not None:
                 import json
                 data[key] = json.dumps(value, ensure_ascii=False)
-        response = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=data, files=files, timeout=90)
+        response = telegram_http.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=data, files=files, timeout=90)
         result = response.json()
         if not result.get("ok"):
             log.error("Telegram %s failed for stored media: %s", method, result.get("description"))
@@ -908,6 +932,7 @@ def _migrate_legacy_start_settings():
             if urls and not _replace_settings_document("start_buttons", {"buttons": urls}):
                 return
         mongo_db.settings.delete_one({"_id": "start_message"})
+        _invalidate_start_settings_cache()
         legacy_start_migration_checked = True
         log.info("Migrated legacy Start configuration into separate caption, media, and button settings")
     except Exception:
@@ -932,18 +957,33 @@ def _start_prompt_text(kind, slot=None, step=None):
 
 
 def _edit_start_setup_prompt(setup, text):
-    """Keep prompts in the existing settings panel with fixed page-specific Back routes."""
-    page = {"caption": "caption", "media": "media", "button": "buttons"}.get(setup.get("kind"), "main")
-    return tg("editMessageText", {
-        "chat_id": int(setup["chat_id"]), "message_id": int(setup["message_id"]),
-        "text": text, "parse_mode": "HTML", "disable_web_page_preview": True,
-        "reply_markup": {"inline_keyboard": [[{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": f"startcfg:{page}"}]]},
-    })
+    """Show prompts as separate messages below the persistent settings panel."""
+    payload = {
+        "chat_id": int(setup["chat_id"]),
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }
+    prompt_id = setup.get("prompt_message_id")
+    if prompt_id:
+        result = tg("editMessageText", {**payload, "message_id": int(prompt_id)})
+        if result and result.get("ok"):
+            return result
+    result = tg("sendMessage", payload)
+    sent = (result or {}).get("result") or {}
+    if result and result.get("ok") and sent.get("message_id"):
+        setup["prompt_message_id"] = int(sent["message_id"])
+    return result
 
 
 def _clear_start_setup(user_id):
-    # Pending input is memory-only. Incomplete button text is never written to MongoDB.
-    start_setup_pending.pop(int(user_id), None)
+    # Pending input and prompt IDs stay in memory only; no temporary database records.
+    setup = start_setup_pending.pop(int(user_id), None)
+    if setup and setup.get("prompt_message_id"):
+        tg("deleteMessage", {
+            "chat_id": int(setup["chat_id"]),
+            "message_id": int(setup["prompt_message_id"]),
+        }, timeout=8)
 
 
 def _cancel_start_setup(user_id):
@@ -974,6 +1014,7 @@ def _delete_start_button_settings():
         return False
     try:
         mongo_db.settings.delete_one({"_id": "start_buttons"})
+        _invalidate_start_settings_cache()
         return True
     except Exception:
         log.exception("Could not remove Start button settings")
@@ -1239,7 +1280,7 @@ def _send_saved_start(chat_id, user):
             elif entities:
                 data["caption_entities"] = __import__("json").dumps(entities, ensure_ascii=False)
             with open(image_path, "rb") as photo:
-                response = requests.post(
+                response = telegram_http.post(
                     f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto", data=data,
                     files={"photo": ("default_start.jpg", photo, "image/jpeg")}, timeout=25,
                 )
@@ -1374,13 +1415,14 @@ def handle_admin_message(message):
             joinmessage_pending.discard(user_id)
         broadcast_pending.discard(user_id)
         if not mongo_ready:
-            send_text(chat_id, "The database is temporarily unavailable. Please try again later.")
+            send_text(chat_id, "<i>The database is temporarily unavailable. Please try again later.</i>", parse_mode="HTML")
             return
         try:
             _migrate_legacy_start_settings()
             _remove_gridfs_media(_start_media_record())
             mongo_db.settings.delete_many({"_id": {"$in": ["start_message", "start_caption", "start_media", "start_buttons"]}})
-            send_text(chat_id, "✅ Built-in default /start message is now active.")
+            _invalidate_start_settings_cache()
+            send_text(chat_id, "<i>✨ Built-in default /start message is now active.</i>", parse_mode="HTML")
         except Exception:
             log.exception("Could not restore default /start message")
             send_text(chat_id, "❌ Could not restore the default. Please check MongoDB.")
@@ -1492,8 +1534,8 @@ def handle_admin_message(message):
             }):
                 _delete_user_input(message)
                 _clear_start_setup(user_id)
-                _edit_start_panel(setup["chat_id"], setup["message_id"], "caption",
-                                  "✨ Successfully Updated New Start Message Caption.")
+                _edit_start_panel(setup["chat_id"], setup["message_id"], "caption")
+                send_text(chat_id, "<i>✨ Successfully Updated New Start Message Caption.</i>", parse_mode="HTML")
             else:
                 _delete_user_input(message)
                 _edit_start_setup_prompt(setup, "<i>Could not save the caption. Please try again.</i>" + _start_prompt_text("caption"))
@@ -1526,8 +1568,8 @@ def handle_admin_message(message):
                 _remove_gridfs_media(previous)
                 _delete_user_input(message)
                 _clear_start_setup(user_id)
-                _edit_start_panel(setup["chat_id"], setup["message_id"], "media",
-                                  "✨ Start Message media added successfully.")
+                _edit_start_panel(setup["chat_id"], setup["message_id"], "media")
+                send_text(chat_id, "<i>✨ Start Message media added successfully.</i>", parse_mode="HTML")
             else:
                 _remove_gridfs_media(metadata)
                 _delete_user_input(message)
@@ -1557,8 +1599,8 @@ def handle_admin_message(message):
             if _save_start_button(slot, {"text": setup["button_text"], "url": value, "enabled": True}):
                 _delete_user_input(message)
                 _clear_start_setup(user_id)
-                _edit_start_panel(setup["chat_id"], setup["message_id"], "buttons",
-                                  f"✨ Start Message Button {slot} added successfully.")
+                _edit_start_panel(setup["chat_id"], setup["message_id"], "buttons")
+                send_text(chat_id, f"<i>✨ Start Message Button {slot} added successfully.</i>", parse_mode="HTML")
             else:
                 _delete_user_input(message)
                 _edit_start_setup_prompt(setup, "<i>Could not save the button URL. Please try again.</i>" +
@@ -1777,6 +1819,7 @@ def handle_callback_query(callback):
             if mongo_ready:
                 try:
                     mongo_db.settings.delete_one({"_id": "start_caption"})
+                    _invalidate_start_settings_cache()
                     _edit_start_panel(chat_id, message_id, "caption")
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
                         "text": "✨ Successfully Restored to default.", "show_alert": True})
@@ -1798,8 +1841,8 @@ def handle_callback_query(callback):
                     _remove_gridfs_media(old_media)
                     _clear_start_setup(user_id)
                     _edit_start_panel(chat_id, message_id, "media")
-                    tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
-                        "text": "✨ Successfully removed your bot start poster.", "show_alert": True})
+                    send_text(chat_id, "<i>✨ Successfully removed your bot start poster.</i>", parse_mode="HTML")
+                    tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
                 except Exception:
                     log.exception("Could not remove custom Start media")
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
@@ -1900,16 +1943,7 @@ def process_update(update):
         with joinmessage_lock:
             join_pending = user_id in joinmessage_pending
         pending_admin_message = start_pending or join_pending or user_id in broadcast_pending or user_id in start_setup_pending
-        responds_to_message = (
-            chat.get("type") == "private"
-            and (command == "/start" or (is_global_admin(user_id) and pending_admin_message))
-        )
-        if responds_to_message:
-            # Keep Telegram's native action visible throughout actual processing.
-            with chat_action_status(chat_id, _action_for_message(message)):
-                handle_admin_message(message)
-        else:
-            handle_admin_message(message)
+        handle_admin_message(message)
 
 
 def _process_update_safely(update):
