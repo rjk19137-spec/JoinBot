@@ -1528,10 +1528,10 @@ def handle_admin_message(message):
                 _edit_start_setup_prompt(setup, "<i>Could not save the caption. Please try again.</i>" + _start_prompt_text("caption"))
             return
         if kind == "media":
-            media_keys = ("photo", "video", "document", "animation", "audio")
+            media_keys = ("photo", "animation")
             if not any(message.get(key) for key in media_keys):
                 _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>Send a photo, video, document, animation, or audio file.</i>")
+                _edit_start_setup_prompt(setup, "<i>Only GIFs and images are supported. Send the new start media here.</i>")
                 return
             if not _message_metadata_precheck(message):
                 _delete_user_input(message)
@@ -1549,7 +1549,8 @@ def handle_admin_message(message):
                 _remove_gridfs_media(previous)
                 _delete_user_input(message)
                 _clear_start_setup(user_id)
-                _edit_start_panel(setup["chat_id"], setup["message_id"], "media")
+                _edit_start_panel(setup["chat_id"], setup["message_id"], "media",
+                                  "✨ Start Message media added successfully.")
             else:
                 _remove_gridfs_media(metadata)
                 _delete_user_input(message)
@@ -1562,11 +1563,7 @@ def handle_admin_message(message):
                 _edit_start_setup_prompt(setup, f"<i>Button text must contain 1–64 characters. Send the text for Button {setup['slot']} again.</i>")
                 return
             slot = int(setup["slot"])
-            if not _save_start_button(slot, {"text": value, "url": "", "enabled": False}):
-                _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>Could not save the button text. Please try again.</i>")
-                return
-            setup["step"], setup["button_text"] = "url", _small_caps(value)
+            setup["step"], setup["button_text"] = "url", value
             _delete_user_input(message)
             _edit_start_setup_prompt(setup, _start_prompt_text("button", slot, "url"))
             return
@@ -1583,7 +1580,8 @@ def handle_admin_message(message):
             if _save_start_button(slot, {"text": setup["button_text"], "url": value, "enabled": True}):
                 _delete_user_input(message)
                 _clear_start_setup(user_id)
-                _edit_start_panel(setup["chat_id"], setup["message_id"], "main")
+                _edit_start_panel(setup["chat_id"], setup["message_id"], "buttons",
+                                  f"✨ Start Message Button {slot} added successfully.")
             else:
                 _delete_user_input(message)
                 _edit_start_setup_prompt(setup, "<i>Could not save the button URL. Please try again.</i>" +
@@ -1743,9 +1741,13 @@ def handle_callback_query(callback):
     message = callback.get("message") or {}
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
-    if data != "startcfg:caption_show":
+    if data not in {"startcfg:caption_show", "startcfg:caption_default", "startcfg:media_remove"}:
         tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
     if data in {"about:open", "about:back"}:
+        if data == "about:open" and not _about_enabled():
+            tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
+                "text": "About is currently disabled.", "show_alert": True})
+            return
         if data == "about:open":
             result = _edit_start_message_to_about(message, user)
         else:
@@ -1758,12 +1760,16 @@ def handle_callback_query(callback):
 
     if data.startswith("startcfg:"):
         action = data.split(":", 1)[1]
-        if action == "main":
-            _clear_start_setup(user_id)
-            _edit_start_panel(chat_id, message_id, "main")
-        elif action in ("caption", "media"):
+        if action in ("main", "caption", "media", "buttons"):
             _clear_start_setup(user_id)
             _edit_start_panel(chat_id, message_id, action)
+        elif action == "about_toggle":
+            enabled = not _about_enabled()
+            if _db_set("about_enabled", {"enabled": enabled}):
+                _edit_start_panel(chat_id, message_id, "main")
+            else:
+                tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
+                    "text": "Could not update About availability.", "show_alert": True})
         elif action == "caption_edit":
             start_setup_pending[user_id] = {"kind": "caption", "chat_id": chat_id, "message_id": message_id}
             tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
@@ -1791,15 +1797,15 @@ def handle_callback_query(callback):
                 try:
                     mongo_db.settings.delete_one({"_id": "start_caption"})
                     _edit_start_panel(chat_id, message_id, "caption")
+                    tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
+                        "text": "✨ Successfully Restored to default.", "show_alert": True})
                 except Exception:
                     log.exception("Could not restore the default Start caption")
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
                         "text": "Could not restore the default caption.", "show_alert": True})
         elif action == "media_edit":
             start_setup_pending[user_id] = {"kind": "media", "chat_id": chat_id, "message_id": message_id}
-            tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
-                "text": _start_prompt_text("media"), "parse_mode": "HTML", "disable_web_page_preview": True,
-                "reply_markup": {"inline_keyboard": [[{"text": "ᴄᴀɴᴄᴇʟ", "callback_data": "startcfg:main"}]]}})
+            _edit_start_setup_prompt(start_setup_pending[user_id], _start_prompt_text("media"))
         elif action == "media_remove":
             old_media = _start_media_record()
             if mongo_ready:
@@ -1808,6 +1814,8 @@ def handle_callback_query(callback):
                     _remove_gridfs_media(old_media)
                     _clear_start_setup(user_id)
                     _edit_start_panel(chat_id, message_id, "media")
+                    tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
+                        "text": "✨ Successfully removed your bot start poster.", "show_alert": True})
                 except Exception:
                     log.exception("Could not remove custom Start media")
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
@@ -1820,26 +1828,22 @@ def handle_callback_query(callback):
             while len(buttons) < 4:
                 buttons.append({})
             current = buttons[slot - 1] if isinstance(buttons[slot - 1], dict) else {}
-            if current.get("enabled") and current.get("url"):
+            if _start_button_enabled(current):
                 buttons[slot - 1] = {}
-                if _replace_settings_document("start_buttons", {"buttons": buttons}):
+                if any(_start_button_enabled(item) for item in buttons):
+                    saved = _replace_settings_document("start_buttons", {"buttons": buttons})
+                else:
+                    saved = _delete_start_button_settings()
+                if saved:
                     _clear_start_setup(user_id)
-                    _edit_start_panel(chat_id, message_id, "main")
+                    _edit_start_panel(chat_id, message_id, "buttons")
                 else:
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
                         "text": "Could not update this button. Please try again.", "show_alert": True})
             else:
                 start_setup_pending[user_id] = {"kind": "button", "step": "text", "slot": slot,
                                                 "chat_id": chat_id, "message_id": message_id}
-                tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
-                    "text": _start_prompt_text("button", slot, "text"), "parse_mode": "HTML",
-                    "disable_web_page_preview": True,
-                    "reply_markup": {"inline_keyboard": [[{"text": "ᴄᴀɴᴄᴇʟ", "callback_data": "startcfg:main"}]]}})
-        elif action == "close":
-            _clear_start_setup(user_id)
-            tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
-                "text": "<i>Start message settings closed.</i>", "parse_mode": "HTML",
-                "reply_markup": {"inline_keyboard": []}})
+                _edit_start_setup_prompt(start_setup_pending[user_id], _start_prompt_text("button", slot, "text"))
         return
 
     if data.startswith("joincfg:"):
