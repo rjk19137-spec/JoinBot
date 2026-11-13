@@ -1777,7 +1777,7 @@ def health():
         "polling_mode": "single Render service",
         "polling_active": bool(poller_state["alive"]),
         "last_poll_success": poller_state["last_success"],
-        "polling_error": poller_state["last_error"],
+        "polling_error": "Telegram polling error" if poller_state["last_error"] else None,
         "storage": "mongodb",
     })
 
