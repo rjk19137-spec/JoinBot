@@ -1097,18 +1097,18 @@ def _start_button_keyboard():
 def _start_settings_keyboard(page="main"):
     caption, media, buttons = _start_caption_record(), _start_media_record(), _start_button_records()
     if page == "caption":
-        add_label = "ᴇᴅɪᴛ" if caption and caption.get("text") is not None else "✚ ᴀᴅᴅ"
         return {"inline_keyboard": [
-            [{"text": add_label, "callback_data": "startcfg:caption_edit"},
+            [{"text": "ᴇᴅɪᴛ", "callback_data": "startcfg:caption_edit"},
              {"text": "sᴇᴇ", "callback_data": "startcfg:caption_show"}],
             [{"text": "ᴅᴇғᴀᴜʟᴛ", "callback_data": "startcfg:caption_default"}],
             [{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "startcfg:main"}],
         ]}
     if page == "media":
-        row = [{"text": "✚ ᴀᴅᴅ", "callback_data": "startcfg:media_edit"}]
-        if media and media.get("content_type"):
-            row.append({"text": "ʀᴇᴍᴏᴠᴇ", "callback_data": "startcfg:media_remove"})
-        return {"inline_keyboard": [row, [{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "startcfg:main"}]]}
+        return {"inline_keyboard": [
+            [{"text": "✚ ᴀᴅᴅ", "callback_data": "startcfg:media_edit"},
+             {"text": "ʀᴇᴍᴏᴠᴇ", "callback_data": "startcfg:media_remove"}],
+            [{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "startcfg:main"}],
+        ]}
     if page == "buttons":
         rows = []
         for base in (0, 2):
