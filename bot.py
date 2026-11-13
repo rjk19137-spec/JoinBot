@@ -52,6 +52,7 @@ startmessage_pending = set()
 start_setup_pending = {}
 legacy_start_migration_checked = False
 broadcast_pending = set()
+owner_commands_panels = {}
 joinmessage_lock = threading.Lock()
 startmessage_lock = threading.Lock()
 started_at = time.time()
@@ -1227,6 +1228,31 @@ def is_global_admin(user_id):
     return int(user_id or 0) in ADMIN_IDS
 
 
+def _send_owner_commands_panel(chat_id, user_id):
+    """Replace the previous in-memory owner command panel without database writes."""
+    previous_message_id = owner_commands_panels.get(int(user_id))
+    if previous_message_id:
+        tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(previous_message_id)}, timeout=8)
+    panel_text = (
+        "<i>✦ <b>ᴏᴡɴᴇʀ ᴄᴏᴍᴍᴀɴᴅs</b>\n\n"
+        "<b>/setstart</b> — Configure the Start message\n"
+        "<b>/default</b> — Restore built-in Start defaults\n"
+        "<b>/joinmessage</b> — Configure the approval message\n"
+        "<b>/empty</b> — Remove the saved approval message\n"
+        "<b>/broadcast</b> — Copy a message to registered users\n"
+        "<b>/stats</b> — View bot statistics\n"
+        "<b>/cancel</b> — Cancel the active setup\n"
+        "<b>/commands</b> — Refresh this command panel</i>"
+    )
+    result = send_text(chat_id, panel_text, parse_mode="HTML", disable_web_page_preview=True)
+    sent = (result or {}).get("result") or {}
+    if result and result.get("ok") and sent.get("message_id"):
+        owner_commands_panels[int(user_id)] = int(sent["message_id"])
+    else:
+        owner_commands_panels.pop(int(user_id), None)
+    return result
+
+
 def handle_admin_message(message):
     chat = message.get("chat") or {}
     user = message.get("from") or {}
@@ -1240,14 +1266,25 @@ def handle_admin_message(message):
         if is_global_admin(user_id):
             _cancel_start_setup(user_id)
         _send_saved_start(chat_id, user)
+        return
+    if not is_global_admin(user_id):
+        return
+    if command == "/commands":
+        _cancel_start_setup(user_id)
+        with startmessage_lock:
+            startmessage_pending.discard(user_id)
+        with joinmessage_lock:
+            joinmessage_pending.discard(user_id)
+        broadcast_pending.discard(user_id)
+        _delete_user_input(message)
+        _send_owner_commands_panel(chat_id, user_id)
+        return
         threading.Thread(
             target=_record_start_activity,
             args=(user_id,),
             daemon=True,
             name=f"start-record-{user_id}",
         ).start()
-        return
-    if not is_global_admin(user_id):
         return
     if command == "/setstart":
         _migrate_legacy_start_settings()
@@ -1772,7 +1809,7 @@ def process_update(update):
         responds_to_message = (
             chat.get("type") == "private"
             and (command == "/start" or (is_global_admin(user_id) and (
-                command in {"/setstart", "/default", "/stats", "/joinmessage", "/cancel", "/empty", "/broadcast"}
+                command in {"/commands", "/setstart", "/default", "/stats", "/joinmessage", "/cancel", "/empty", "/broadcast"}
                 or pending_admin_message
             )))
         )
@@ -1861,6 +1898,7 @@ def configure_bot_commands():
         {"command": "start", "description": "Start the Adventure ✨"},
     ]
     admin_commands = public_commands + [
+        {"command": "commands", "description": "Open the owner command panel"},
         {"command": "setstart", "description": "Configure the Start message"},
         {"command": "default", "description": "Restore the default Start message"},
         {"command": "joinmessage", "description": "Configure the Join Message"},
