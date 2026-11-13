@@ -50,6 +50,7 @@ poller_lock = threading.Lock()
 joinmessage_pending = set()
 startmessage_pending = set()
 start_setup_pending = {}
+legacy_start_migration_checked = False
 broadcast_pending = set()
 joinmessage_lock = threading.Lock()
 startmessage_lock = threading.Lock()
@@ -800,50 +801,27 @@ def _message_metadata(message):
 
 
 def _start_caption_record():
-    saved = _db_get("start_caption")
-    if saved is not None:
-        return saved
-    legacy = _db_get("start_message")
-    if not legacy:
-        return None
-    if legacy.get("content_type") == "text":
-        return {"text": legacy.get("text"), "entities": legacy.get("entities") or []}
-    if legacy.get("caption") is not None:
-        return {"text": legacy.get("caption"), "entities": legacy.get("caption_entities") or []}
-    return None
+    return _db_get("start_caption")
 
 
 def _start_media_record():
-    saved = _db_get("start_media")
-    if saved is not None:
-        return saved
-    legacy = _db_get("start_message")
-    if legacy and legacy.get("content_type") not in (None, "text"):
-        return legacy
-    return None
+    return _db_get("start_media")
 
 
 def _start_button_records():
-    doc = _db_get("start_buttons")
-    if doc is not None:
-        value = doc.get("buttons") or []
-        return value if isinstance(value, list) else []
-    legacy = _db_get("start_message") or {}
-    markup = legacy.get("reply_markup") or {}
-    values = []
-    for row in markup.get("inline_keyboard") or []:
-        for button in row:
-            if isinstance(button, dict) and button.get("url"):
-                values.append({"text": button.get("text") or "Open", "url": button["url"], "enabled": True})
-            if len(values) == 4:
-                return values
-    return values
+    doc = _db_get("start_buttons") or {}
+    value = doc.get("buttons") or []
+    return value if isinstance(value, list) else []
 
 
 def _migrate_legacy_start_settings():
     """Move the previous combined Start document into the new independent settings once."""
+    global legacy_start_migration_checked
+    if legacy_start_migration_checked or not mongo_ready:
+        return
     legacy = _db_get("start_message")
-    if not legacy or not mongo_ready:
+    if not legacy:
+        legacy_start_migration_checked = True
         return
     try:
         if _db_get("start_caption") is None:
@@ -878,6 +856,7 @@ def _migrate_legacy_start_settings():
             if urls and not _replace_settings_document("start_buttons", {"buttons": urls}):
                 return
         mongo_db.settings.delete_one({"_id": "start_message"})
+        legacy_start_migration_checked = True
         log.info("Migrated legacy Start configuration into separate caption, media, and button settings")
     except Exception:
         log.exception("Could not migrate legacy Start configuration; keeping the original document")
