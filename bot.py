@@ -1401,7 +1401,7 @@ def handle_admin_message(message):
             return
         if kind == "button" and setup.get("step") == "text":
             value = str(message.get("text") or "").strip()
-            if not value or len(value) > 64:
+            if not value or _utf16_len(value) > 64:
                 _delete_user_input(message)
                 _edit_start_setup_prompt(setup, f"<i>Button text must contain 1–64 characters. Send the text for Button {setup['slot']} again.</i>")
                 return
@@ -1624,7 +1624,10 @@ def handle_callback_query(callback):
                 current, _ = _replace_vars_with_entities(current, caption_record.get("entities") or [], user, None)
             visible = html.unescape(re.sub(r"</?[^>]+>", "", str(current)))
             if len(visible) > 200:
-                visible = visible[:197] + "..."
+                visible = visible[:197]
+                while _utf16_len(visible) > 197:
+                    visible = visible[:-1]
+                visible += "..."
             tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
                 "text": visible or "The caption is empty.", "show_alert": True})
         elif action == "caption_default":
