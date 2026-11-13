@@ -826,6 +826,49 @@ def _start_button_records():
     return values
 
 
+def _migrate_legacy_start_settings():
+    """Move the previous combined Start document into the new independent settings once."""
+    legacy = _db_get("start_message")
+    if not legacy or not mongo_ready:
+        return
+    try:
+        if _db_get("start_caption") is None:
+            if legacy.get("content_type") == "text":
+                if not _replace_settings_document("start_caption", {
+                    "text": legacy.get("text"), "entities": legacy.get("entities") or [],
+                }):
+                    return
+            elif legacy.get("caption") is not None:
+                if not _replace_settings_document("start_caption", {
+                    "text": legacy.get("caption"), "entities": legacy.get("caption_entities") or [],
+                }):
+                    return
+        if legacy.get("content_type") not in (None, "text") and _db_get("start_media") is None:
+            media = dict(legacy)
+            media["caption"] = None
+            media["caption_entities"] = None
+            media["reply_markup"] = None
+            if not _replace_settings_document("start_media", media):
+                return
+        if _db_get("start_buttons") is None:
+            urls = []
+            for row in (legacy.get("reply_markup") or {}).get("inline_keyboard") or []:
+                for button in row:
+                    if isinstance(button, dict) and button.get("url"):
+                        urls.append({"text": button.get("text") or "Open",
+                                     "url": button["url"], "enabled": True})
+                    if len(urls) == 4:
+                        break
+                if len(urls) == 4:
+                    break
+            if urls and not _replace_settings_document("start_buttons", {"buttons": urls}):
+                return
+        mongo_db.settings.delete_one({"_id": "start_message"})
+        log.info("Migrated legacy Start configuration into separate caption, media, and button settings")
+    except Exception:
+        log.exception("Could not migrate legacy Start configuration; keeping the original document")
+
+
 def _start_button_keyboard():
     buttons = _start_button_records()
     rows = []
@@ -1068,6 +1111,7 @@ def _edit_start_message_back(message, user):
 
 def _send_saved_start(chat_id, user):
     """Send the active caption/media configuration and the four fixed URL button slots."""
+    _migrate_legacy_start_settings()
     caption_doc, media_doc = _start_caption_record(), _start_media_record()
     keyboard = _start_user_keyboard()
     if caption_doc and caption_doc.get("text") is not None:
@@ -1151,6 +1195,7 @@ def handle_admin_message(message):
     if not is_global_admin(user_id):
         return
     if command == "/setstart":
+        _migrate_legacy_start_settings()
         _clear_start_setup(user_id)
         with startmessage_lock:
             startmessage_pending.discard(user_id)
