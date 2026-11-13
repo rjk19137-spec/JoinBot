@@ -56,6 +56,9 @@ startmessage_pending = set()
 start_setup_pending = {}
 legacy_start_migration_checked = False
 broadcast_pending = set()
+broadcast_modes = {}
+broadcast_timers = {}
+broadcast_prompts = {}
 owner_commands_panels = {}
 start_settings_panels = {}
 about_enabled_cache = None
@@ -327,7 +330,7 @@ def _record_start_activity(user_id):
     _stat_inc("starts")
 
 
-def _broadcast_message(source_chat_id, source_message_id, action_chat_id, source_message):
+def _broadcast_message(source_chat_id, source_message_id, action_chat_id, source_message, pin=False):
     """Copy the original Telegram message; do not persist broadcast content."""
     if not mongo_ready or users_collection is None:
         return {"delivered": 0, "failed": 0, "total": 0, "error": "The database is temporarily unavailable"}
@@ -344,6 +347,12 @@ def _broadcast_message(source_chat_id, source_message_id, action_chat_id, source
         result = tg("copyMessage", payload, timeout=35)
         if result.get("ok"):
             delivered += 1
+            if pin:
+                copied_id = (result.get("result") or {}).get("message_id")
+                if copied_id:
+                    pinned = tg("pinChatMessage", {"chat_id": int(destination_id), "message_id": int(copied_id), "disable_notification": True}, timeout=10)
+                    if not pinned.get("ok"):
+                        log.warning("Broadcast pin failed for user_id=%s: %s", destination_id, pinned.get("description"))
             continue
         retry_after = (result.get("parameters") or {}).get("retry_after")
         if retry_after:
@@ -352,14 +361,20 @@ def _broadcast_message(source_chat_id, source_message_id, action_chat_id, source
             result = tg("copyMessage", payload, timeout=35)
         if result.get("ok"):
             delivered += 1
+            if pin:
+                copied_id = (result.get("result") or {}).get("message_id")
+                if copied_id:
+                    pinned = tg("pinChatMessage", {"chat_id": int(destination_id), "message_id": int(copied_id), "disable_notification": True}, timeout=10)
+                    if not pinned.get("ok"):
+                        log.warning("Broadcast pin failed for user_id=%s: %s", destination_id, pinned.get("description"))
         else:
             failed += 1
             log.warning("Broadcast copy failed for user_id=%s: %s", destination_id, result.get("description"))
     return {"delivered": delivered, "failed": failed, "total": total}
 
 
-def _run_broadcast_in_background(source_chat_id, source_message_id, admin_chat_id, source_message):
-    result = _broadcast_message(source_chat_id, source_message_id, admin_chat_id, source_message)
+def _run_broadcast_in_background(source_chat_id, source_message_id, admin_chat_id, source_message, pin=False):
+    result = _broadcast_message(source_chat_id, source_message_id, admin_chat_id, source_message, pin=pin)
     if result.get("error"):
         send_text(admin_chat_id, "Broadcast could not start: " + result["error"])
         return
@@ -1325,6 +1340,7 @@ def _send_owner_commands_panel(chat_id, user_id):
         "<b>/joinmessage</b> — Configure the approval message\n"
         "<b>/empty</b> — Remove the saved approval message\n"
         "<b>/broadcast</b> — Copy a message to registered users\n"
+        "<b>/pbroadcast</b> — Broadcast and pin a message in user chats\n"
         "<b>/stats</b> — View bot statistics\n"
         "<b>/cancel</b> — Cancel the active setup\n"
         "<b>/commands</b> — Refresh this command panel</i>"
@@ -1340,6 +1356,34 @@ def _send_owner_commands_panel(chat_id, user_id):
     return result
 
 
+def _cancel_broadcast_wait(user_id, chat_id=None, notify=False):
+    user_id = int(user_id)
+    broadcast_pending.discard(user_id)
+    timer = broadcast_timers.pop(user_id, None)
+    if timer:
+        timer.cancel()
+    prompt_id = broadcast_prompts.pop(user_id, None)
+    if prompt_id and chat_id:
+        tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(prompt_id)}, timeout=8)
+    broadcast_modes.pop(user_id, None)
+    if notify and chat_id:
+        send_text(chat_id, "<i>✨ Broadcast cancelled because no message was received within 30 seconds.</i>", parse_mode="HTML")
+
+
+def _broadcast_wait_expired(user_id, chat_id):
+    if user_id in broadcast_pending:
+        _cancel_broadcast_wait(user_id, chat_id=chat_id, notify=True)
+
+
+def _cancel_owner_work(user_id, chat_id):
+    _cancel_broadcast_wait(user_id, chat_id=chat_id)
+    _clear_start_setup(user_id)
+    with startmessage_lock:
+        startmessage_pending.discard(user_id)
+    with joinmessage_lock:
+        joinmessage_pending.discard(user_id)
+
+
 def handle_admin_message(message):
     chat = message.get("chat") or {}
     user = message.get("from") or {}
@@ -1350,16 +1394,9 @@ def handle_admin_message(message):
     text = str(message.get("text") or "").strip()
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
 
-    # The owner command panel is shown only when explicitly requested.
-    # Other commands must run their own UI without an extra panel message.
-    if is_global_admin(user_id) and command == "/commands":
-        panel_result = _send_owner_commands_panel(chat_id, user_id)
-        if panel_result and panel_result.get("ok"):
-            _delete_user_input(message)
-
     if command == "/start":
         if is_global_admin(user_id):
-            _cancel_start_setup(user_id)
+            _cancel_owner_work(user_id, chat_id)
         start_result = _send_saved_start(chat_id, user)
         if not start_result or not start_result.get("ok"):
             log.error(
@@ -1378,7 +1415,13 @@ def handle_admin_message(message):
         return
     if not is_global_admin(user_id):
         return
+    if command.startswith("/") and command != "/commands":
+        _cancel_owner_work(user_id, chat_id)
     if command == "/commands":
+        _cancel_owner_work(user_id, chat_id)
+        panel_result = _send_owner_commands_panel(chat_id, user_id)
+        if panel_result and panel_result.get("ok"):
+            _delete_user_input(message)
         _cancel_start_setup(user_id)
         with startmessage_lock:
             startmessage_pending.discard(user_id)
@@ -1478,9 +1521,9 @@ def handle_admin_message(message):
             joinmessage_pending.discard(user_id)
         with startmessage_lock:
             startmessage_pending.discard(user_id)
-        broadcast_pending.discard(user_id)
+        _cancel_broadcast_wait(user_id, chat_id=chat_id)
         if not setup:
-            send_text(chat_id, "Cancelled. No changes were made.")
+            send_text(chat_id, "<i>Cancelled. No changes were made.</i>", parse_mode="HTML")
         return
     if command == "/empty":
         _cancel_start_setup(user_id)
@@ -1494,28 +1537,35 @@ def handle_admin_message(message):
         else:
             send_text(chat_id, "Could not remove the saved Join Message. Please try again later.")
         return
-    if command == "/broadcast":
-        _cancel_start_setup(user_id)
-        with startmessage_lock:
-            startmessage_pending.discard(user_id)
-        with joinmessage_lock:
-            joinmessage_pending.discard(user_id)
+    if command in ("/broadcast", "/pbroadcast"):
+        pin_mode = command == "/pbroadcast"
         broadcast_pending.add(user_id)
-        send_text(chat_id, "<b>Broadcast mode</b>\n\nSend the message you want to broadcast. It will be copied directly to every registered user, preserving Telegram formatting, media, GIFs and inline buttons. The message content will not be stored.\n\nSend /cancel to stop.", parse_mode="HTML")
+        broadcast_modes[user_id] = pin_mode
+        prompt = send_text(chat_id,
+            "<i>Send the message to broadcast to all registered users. "
+            + ("It will also be pinned in each user's chat. " if pin_mode else "")
+            + "Formatting, media and inline buttons will be preserved. Reply within 30 seconds or send /cancel.</i>",
+            parse_mode="HTML")
+        prompt_message = (prompt or {}).get("result") or {}
+        if prompt and prompt.get("ok") and prompt_message.get("message_id"):
+            broadcast_prompts[user_id] = int(prompt_message["message_id"])
+        timer = threading.Timer(30.0, _broadcast_wait_expired, args=(user_id, chat_id))
+        timer.daemon = True
+        broadcast_timers[user_id] = timer
+        timer.start()
+        _delete_user_input(message)
         return
 
     if user_id in broadcast_pending:
-        broadcast_pending.discard(user_id)
+        pin_mode = bool(broadcast_modes.get(user_id))
+        _cancel_broadcast_wait(user_id, chat_id=chat_id)
         if message.get("message_id") and not message.get("from", {}).get("is_bot"):
-            send_text(chat_id, "Broadcast started. I will send you the delivery report when it finishes.")
-            threading.Thread(
-                target=_run_broadcast_in_background,
-                args=(chat_id, message["message_id"], chat_id, message),
-                daemon=True,
-                name=f"joinbot-broadcast-{user_id}",
-            ).start()
+            send_text(chat_id, "<i>Broadcast started. I will send you the delivery report when it finishes.</i>", parse_mode="HTML")
+            threading.Thread(target=_run_broadcast_in_background,
+                args=(chat_id, message["message_id"], chat_id, message, pin_mode),
+                daemon=True, name=f"joinbot-broadcast-{user_id}").start()
         else:
-            send_text(chat_id, "Please send a normal Telegram message to broadcast, or use /cancel.")
+            send_text(chat_id, "<i>Please send a message to broadcast, or use /cancel.</i>", parse_mode="HTML")
         return
 
     setup = start_setup_pending.get(user_id)
@@ -2025,6 +2075,7 @@ def configure_bot_commands():
         {"command": "joinmessage", "description": "Configure the Join Message"},
         {"command": "empty", "description": "Remove the Join Message"},
         {"command": "broadcast", "description": "Broadcast a message to users"},
+        {"command": "pbroadcast", "description": "Broadcast and pin a message in user chats"},
         {"command": "stats", "description": "View bot statistics"},
         {"command": "cancel", "description": "Cancel the current setup"},
         {"command": "commands", "description": "Open the owner command panel"},
