@@ -970,6 +970,13 @@ def _clear_start_setup(user_id):
                 _replace_settings_document("start_buttons", {"buttons": buttons})
 
 
+def _cancel_start_setup(user_id):
+    state = start_setup_pending.get(int(user_id))
+    _clear_start_setup(user_id)
+    if state:
+        _edit_start_panel(state["chat_id"], state["message_id"], "main")
+
+
 def _delete_user_input(message):
     chat_id, message_id = (message.get("chat") or {}).get("id"), message.get("message_id")
     if chat_id and message_id:
@@ -1185,7 +1192,7 @@ def handle_admin_message(message):
     command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
     if command == "/start":
         if is_global_admin(user_id):
-            _clear_start_setup(user_id)
+            _cancel_start_setup(user_id)
         _send_saved_start(chat_id, user)
         threading.Thread(
             target=_record_start_activity,
@@ -1198,7 +1205,7 @@ def handle_admin_message(message):
         return
     if command == "/setstart":
         _migrate_legacy_start_settings()
-        _clear_start_setup(user_id)
+        _cancel_start_setup(user_id)
         with startmessage_lock:
             startmessage_pending.discard(user_id)
         with joinmessage_lock:
@@ -1208,7 +1215,7 @@ def handle_admin_message(message):
                   reply_markup=_start_settings_keyboard("main"), disable_web_page_preview=True)
         return
     if command == "/default":
-        _clear_start_setup(user_id)
+        _cancel_start_setup(user_id)
         with startmessage_lock:
             startmessage_pending.discard(user_id)
         with joinmessage_lock:
@@ -1218,6 +1225,7 @@ def handle_admin_message(message):
             send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI first.")
             return
         try:
+            _migrate_legacy_start_settings()
             _remove_gridfs_media(_start_media_record())
             mongo_db.settings.delete_many({"_id": {"$in": ["start_message", "start_caption", "start_media", "start_buttons"]}})
             send_text(chat_id, "✅ Built-in default /start message is now active.")
@@ -1247,7 +1255,7 @@ def handle_admin_message(message):
         send_text(chat_id, "\n".join(lines), parse_mode="HTML")
         return
     if command == "/joinmessage":
-        _clear_start_setup(user_id)
+        _cancel_start_setup(user_id)
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         with startmessage_lock:
@@ -1280,7 +1288,7 @@ def handle_admin_message(message):
             send_text(chat_id, "Cancelled. No changes were made.")
         return
     if command == "/empty":
-        _clear_start_setup(user_id)
+        _cancel_start_setup(user_id)
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         with startmessage_lock:
@@ -1292,7 +1300,7 @@ def handle_admin_message(message):
             send_text(chat_id, "Could not disable it. Check that MONGODB_URI is configured and MongoDB is reachable.")
         return
     if command == "/broadcast":
-        _clear_start_setup(user_id)
+        _cancel_start_setup(user_id)
         with startmessage_lock:
             startmessage_pending.discard(user_id)
         with joinmessage_lock:
