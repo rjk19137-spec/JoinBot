@@ -967,7 +967,8 @@ def _edit_start_setup_prompt(setup, text):
     prompt_id = setup.get("prompt_message_id")
     if prompt_id:
         result = tg("editMessageText", {**payload, "message_id": int(prompt_id)})
-        if result and result.get("ok"):
+        error = str((result or {}).get("description") or "").lower()
+        if result and (result.get("ok") or "message is not modified" in error):
             return result
     result = tg("sendMessage", payload)
     sent = (result or {}).get("result") or {}
@@ -1838,6 +1839,7 @@ def handle_callback_query(callback):
             if mongo_ready:
                 try:
                     mongo_db.settings.delete_one({"_id": "start_media"})
+                    _invalidate_start_settings_cache()
                     _remove_gridfs_media(old_media)
                     _clear_start_setup(user_id)
                     _edit_start_panel(chat_id, message_id, "media")
@@ -1938,11 +1940,6 @@ def process_update(update):
         chat_id = int(chat.get("id") or 0)
         text = str(message.get("text") or "").strip()
         command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
-        with startmessage_lock:
-            start_pending = user_id in startmessage_pending
-        with joinmessage_lock:
-            join_pending = user_id in joinmessage_pending
-        pending_admin_message = start_pending or join_pending or user_id in broadcast_pending or user_id in start_setup_pending
         handle_admin_message(message)
 
 
