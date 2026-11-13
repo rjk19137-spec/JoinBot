@@ -17,6 +17,20 @@ from flask import Flask, jsonify, request
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("joinbot")
 
+
+class _SecretRedactingFormatter(logging.Formatter):
+    """Redact credentials even when an exception traceback includes a request URL."""
+    def format(self, record):
+        rendered = super().format(record)
+        for secret in (BOT_TOKEN, MONGODB_URI):
+            if secret:
+                rendered = rendered.replace(secret, "[REDACTED]")
+        return rendered
+
+
+for _handler in logging.getLogger().handlers:
+    _handler.setFormatter(_SecretRedactingFormatter("%(asctime)s %(levelname)s %(message)s"))
+
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
 DEFAULT_START = "✦ <b>𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐉𝐎𝐈𝐍 𝐁𝐎𝐓</b> ✦\n\n<i>Hello</i> <i>{mention}</i>,\n\n⚡ <b>Approve join requests effortlessly with {bot_mention}.</b>\n\n<b>What can I do?</b>\nI automatically approve join requests.\nJust make me an admin of your channel and grant me the required permissions."
@@ -953,6 +967,15 @@ def _start_prompt_text(kind, slot=None, step=None):
     return f"<i>Send the text for Button {slot}.</i>"
 
 
+def _edit_start_setup_prompt(setup, text):
+    """Keep validation errors and prompts inside the one editable settings panel."""
+    return tg("editMessageText", {
+        "chat_id": int(setup["chat_id"]), "message_id": int(setup["message_id"]),
+        "text": text, "parse_mode": "HTML", "disable_web_page_preview": True,
+        "reply_markup": {"inline_keyboard": [[{"text": "ᴄᴀɴᴄᴇʟ", "callback_data": "startcfg:main"}]]},
+    })
+
+
 def _clear_start_setup(user_id):
     state = start_setup_pending.pop(int(user_id), None)
     if state and state.get("kind") == "button":
@@ -1268,12 +1291,14 @@ def handle_admin_message(message):
         _clear_start_setup(user_id)
         if setup:
             _edit_start_panel(setup["chat_id"], setup["message_id"], "main")
+            _delete_user_input(message)
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         with startmessage_lock:
             startmessage_pending.discard(user_id)
         broadcast_pending.discard(user_id)
-        send_text(chat_id, "Cancelled. No changes were made.")
+        if not setup:
+            send_text(chat_id, "Cancelled. No changes were made.")
         return
     if command == "/empty":
         _clear_start_setup(user_id)
@@ -1316,30 +1341,37 @@ def handle_admin_message(message):
         kind = setup.get("kind")
         if kind == "caption":
             if message.get("text") is None:
-                send_text(chat_id, "Please send the caption as a text message.")
+                _delete_user_input(message)
+                _edit_start_setup_prompt(setup, "<i>Please send the caption as a text message.</i>" + _start_prompt_text("caption"))
                 return
             if _utf16_len(message.get("text", "")) > 1024:
-                send_text(chat_id, "The Start caption must be 1,024 characters or fewer because it is sent with media.")
+                _delete_user_input(message)
+                _edit_start_setup_prompt(setup, "<i>The caption exceeds Telegram's 1,024-character media limit. Please try again.</i>" + _start_prompt_text("caption"))
                 return
-            if _replace_settings_document("start_caption", {"text": message.get("text", ""),
-                                                              "entities": message.get("entities") or []}):
+            if _replace_settings_document("start_caption", {
+                "text": message.get("text", ""), "entities": message.get("entities") or [],
+            }):
                 _delete_user_input(message)
                 _clear_start_setup(user_id)
                 _edit_start_panel(setup["chat_id"], setup["message_id"], "caption")
             else:
-                send_text(chat_id, "Could not save the caption. Please try again.")
+                _delete_user_input(message)
+                _edit_start_setup_prompt(setup, "<i>Could not save the caption. Please try again.</i>" + _start_prompt_text("caption"))
             return
         if kind == "media":
             media_keys = ("photo", "video", "document", "animation", "audio")
             if not any(message.get(key) for key in media_keys):
-                send_text(chat_id, "Please send a supported media file.")
+                _delete_user_input(message)
+                _edit_start_setup_prompt(setup, "<i>Send a photo, video, document, animation, or audio file.</i>")
                 return
             if not _message_metadata_precheck(message):
-                send_text(chat_id, "Media must be 10 MiB or smaller. Please try again.")
+                _delete_user_input(message)
+                _edit_start_setup_prompt(setup, "<i>Media must be 10 MiB or smaller. Please try again.</i>")
                 return
             metadata = _message_metadata(message)
             if not metadata or metadata.get("content_type") == "text":
-                send_text(chat_id, "Could not save this media. Please try another file.")
+                _delete_user_input(message)
+                _edit_start_setup_prompt(setup, "<i>Could not save this media. Please try another file.</i>")
                 return
             metadata["caption"] = None
             metadata["caption_entities"] = None
@@ -1351,30 +1383,32 @@ def handle_admin_message(message):
                 _edit_start_panel(setup["chat_id"], setup["message_id"], "media")
             else:
                 _remove_gridfs_media(metadata)
-                send_text(chat_id, "Could not save the media. Please try again.")
+                _delete_user_input(message)
+                _edit_start_setup_prompt(setup, "<i>Could not save the media. Please try again.</i>")
             return
         if kind == "button" and setup.get("step") == "text":
             value = str(message.get("text") or "").strip()
             if not value or len(value) > 64:
-                send_text(chat_id, "Button text must contain 1–64 characters. Please try again.")
+                _delete_user_input(message)
+                _edit_start_setup_prompt(setup, f"<i>Button text must contain 1–64 characters. Send the text for Button {setup['slot']} again.</i>")
                 return
             slot = int(setup["slot"])
             if not _save_start_button(slot, {"text": value, "url": "", "enabled": False}):
-                send_text(chat_id, "Could not save the button text. Please try again.")
+                _delete_user_input(message)
+                _edit_start_setup_prompt(setup, "<i>Could not save the button text. Please try again.</i>")
                 return
             setup["step"], setup["button_text"] = "url", value
             _delete_user_input(message)
-            tg("editMessageText", {"chat_id": setup["chat_id"], "message_id": setup["message_id"],
-                "text": _start_prompt_text("button", slot, "url"), "parse_mode": "HTML",
-                "disable_web_page_preview": True,
-                "reply_markup": {"inline_keyboard": [[{"text": "ᴄᴀɴᴄᴇʟ", "callback_data": "startcfg:main"}]]}})
+            _edit_start_setup_prompt(setup, _start_prompt_text("button", slot, "url"))
             return
         if kind == "button" and setup.get("step") == "url":
             from urllib.parse import urlparse
             value = str(message.get("text") or "").strip()
             parsed = urlparse(value)
             if len(value) > 2048 or parsed.scheme not in ("http", "https") or not parsed.netloc or any(ch.isspace() for ch in value):
-                send_text(chat_id, "Please send a valid http:// or https:// URL.")
+                _delete_user_input(message)
+                _edit_start_setup_prompt(setup, "<i>Please send a valid http:// or https:// URL.</i>" +
+                                         _start_prompt_text("button", setup["slot"], "url"))
                 return
             slot = int(setup["slot"])
             if _save_start_button(slot, {"text": setup["button_text"], "url": value, "enabled": True}):
@@ -1382,7 +1416,9 @@ def handle_admin_message(message):
                 _clear_start_setup(user_id)
                 _edit_start_panel(setup["chat_id"], setup["message_id"], "main")
             else:
-                send_text(chat_id, "Could not save the button URL. Please try again.")
+                _delete_user_input(message)
+                _edit_start_setup_prompt(setup, "<i>Could not save the button URL. Please try again.</i>" +
+                                         _start_prompt_text("button", slot, "url"))
             return
 
     with startmessage_lock:
