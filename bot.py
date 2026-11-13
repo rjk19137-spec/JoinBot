@@ -478,8 +478,10 @@ def _replace_vars_with_entities(template, entities, user, chat=None):
             bot_name = html.unescape(match.group(2))
     chat_name = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "this chat")
     replacements = {
+        "{user_name}": (user_name, None),
         "{mention}": (user_name, {"type": "text_mention", "user": {"id": user_id, "is_bot": bool(user.get("is_bot")), "first_name": str(user.get("first_name") or user_name), **({"last_name": user["last_name"]} if user.get("last_name") else {}), **({"username": user["username"]} if user.get("username") else {})}} if user_id else None),
         "{chat}": (chat_name, None),
+        "{bot_name}": (bot_name, None),
         "{bot_mention}": (bot_name, {"type": "text_link", "url": f"https://t.me/{bot_username}"} if bot_username else None),
     }
     # Work in Python character offsets for safe slicing, then translate to Telegram UTF-16 offsets.
@@ -579,8 +581,10 @@ def _replace_vars_html(template, user, chat=None):
     mention = f'<a href="tg://user?id={user_id}">{html.escape(user_name)}</a>' if user_id else html.escape(user_name)
     chat_name = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "this chat")
     return (str(template or "")
+            .replace("{user_name}", html.escape(user_name))
             .replace("{mention}", mention)
             .replace("{chat}", html.escape(chat_name))
+            .replace("{bot_name}", html.escape(str(os.environ.get("BOT_DISPLAY_NAME", "JoinBot")).strip() or "JoinBot"))
             .replace("{bot_mention}", _bot_mention()))
 
 
@@ -684,7 +688,7 @@ def _copy_saved_message(doc, destination_chat_id, user, chat=None, override_text
         else:
             caption = override_text
     template = text if text is not None else caption
-    has_vars = any(token in str(template or "") for token in ("{mention}", "{chat}", "{bot_mention}"))
+    has_vars = any(token in str(template or "") for token in ("{user_name}", "{mention}", "{chat}", "{bot_name}", "{bot_mention}"))
     payload = {"chat_id": int(destination_chat_id)}
     if content_type == "text":
         source_text = text or ""
@@ -806,9 +810,11 @@ def _start_button_keyboard():
 def _start_settings_keyboard(page="main"):
     caption, media, buttons = _start_caption_record(), _start_media_record(), _start_button_records()
     if page == "caption":
+        first_row = [{"text": "ᴇᴅɪᴛ" if caption else "➕ ᴀᴅᴅ", "callback_data": "startcfg:caption_edit"}]
+        if caption:
+            first_row.append({"text": "sʜᴏᴡ", "callback_data": "startcfg:caption_show"})
         return {"inline_keyboard": [
-            [{"text": "ᴇᴅɪᴛ" if caption else "➕ ᴀᴅᴅ", "callback_data": "startcfg:caption_edit"},
-             {"text": "sʜᴏᴡ", "callback_data": "startcfg:caption_show"}],
+            first_row,
             [{"text": "ᴅᴇғᴀᴜʟᴛ", "callback_data": "startcfg:caption_default"}],
             [{"text": "ʙᴀᴄᴋ", "callback_data": "startcfg:main"}],
         ]}
@@ -819,10 +825,13 @@ def _start_settings_keyboard(page="main"):
         return {"inline_keyboard": [row, [{"text": "ʙᴀᴄᴋ", "callback_data": "startcfg:main"}]]}
     rows = [[{"text": "ᴄᴀᴘᴛɪᴏɴ", "callback_data": "startcfg:caption"},
              {"text": "ᴍᴇᴅɪᴀ", "callback_data": "startcfg:media"}]]
-    for index in range(4):
-        item = buttons[index] if index < len(buttons) and isinstance(buttons[index], dict) else {}
-        state = "🟢" if item.get("enabled") and item.get("url") else "🔴"
-        rows.append([{"text": f"ʙᴜᴛᴛᴏɴ {index + 1} {state}", "callback_data": f"startcfg:button:{index + 1}"}])
+    for base in (0, 2):
+        row = []
+        for index in range(base, base + 2):
+            item = buttons[index] if index < len(buttons) and isinstance(buttons[index], dict) else {}
+            state = "🟢" if item.get("enabled") and item.get("url") else "🔴"
+            row.append({"text": f"ʙᴜᴛᴛᴏɴ {index + 1} {state}", "callback_data": f"startcfg:button:{index + 1}"})
+        rows.append(row)
     rows.append([{"text": "ʙᴀᴄᴋ", "callback_data": "startcfg:close"}])
     return {"inline_keyboard": rows}
 
@@ -835,11 +844,12 @@ def _start_panel_text(page="main"):
         return "<i>✦ <b><i>ᴄᴀᴘᴛɪᴏɴ sᴇᴛᴛɪɴɢs</i></b>\n\nStatus: <b><i>{}</i></b>\nEdit, show, or restore the built-in caption.</i>".format(caption_state)
     if page == "media":
         return "<i>✦ <b><i>ᴍᴇᴅɪᴀ sᴇᴛᴛɪɴɢs</i></b>\n\nStatus: <b><i>{}</i></b>\nAdd or replace custom media. Removing it restores the built-in image.</i>".format(media_state)
+    import html
     states = []
     for index in range(4):
         item = buttons[index] if index < len(buttons) and isinstance(buttons[index], dict) else {}
         enabled = bool(item.get("enabled") and item.get("url"))
-        states.append(f"<i>Button {index + 1}: <b><i>{'🟢 ' + str(item.get('text')) if enabled else '🔴 Disabled'}</i></b></i>")
+        states.append(f"<i>Button {index + 1}: <b><i>{'🟢 ' + html.escape(str(item.get('text'))) if enabled else '🔴 Disabled'}</i></b></i>")
     return ("<i>✦ <b><i>sᴛᴀʀᴛ ᴍᴇssᴀɢᴇ sᴇᴛᴛɪɴɢs</i></b>\n\n"
             f"<i>Caption: <b><i>{caption_state}</i></b></i>\n<i>Media: <b><i>{media_state}</i></b></i>\n\n"
             "<b><i>ʙᴜᴛᴛᴏɴ sᴛᴀᴛᴜs</i></b>\n" + "\n".join(states) +
@@ -939,22 +949,18 @@ def _start_keyboard_for_edit(callback_data="about:open"):
 
 
 def _start_content_for_edit(user):
-    """Return the original Start text/caption and entities without persisting anything."""
-    doc = _db_get("start_message")
-    if doc and doc.get("content_type"):
-        if doc.get("content_type") == "text":
-            raw = doc.get("text") or ""
-            if any(token in raw for token in ("{mention}", "{chat}", "{bot_mention}")):
-                value, entities = _replace_vars_with_entities(raw, doc.get("entities"), user, None)
-                return "text", value, entities, None
-            return "text", raw, doc.get("entities"), None
-        raw = doc.get("caption") or ""
-        if any(token in raw for token in ("{mention}", "{chat}", "{bot_mention}")):
-            value, entities = _replace_vars_with_entities(raw, doc.get("caption_entities"), user, None)
-            return "caption", value, entities, None
-        return "caption", raw, doc.get("caption_entities"), None
-
-    return "caption", _replace_vars_html(DEFAULT_START, user), None, "HTML"
+    """Recreate the active Start caption/text for stateless About -> Back navigation."""
+    caption_doc = _start_caption_record()
+    if caption_doc and caption_doc.get("text") is not None:
+        raw = caption_doc.get("text") or ""
+        value, entities = _replace_vars_with_entities(raw, caption_doc.get("entities"), user, None)
+        parse_mode = None
+    else:
+        value, entities, parse_mode = _replace_vars_html(DEFAULT_START, user), None, "HTML"
+    has_media = bool(_start_media_record()) or os.path.isfile(
+        os.path.join(os.path.dirname(__file__), "assets", "default_start.jpg")
+    )
+    return ("caption" if has_media else "text"), value, entities, parse_mode
 
 
 def _edit_start_message_to_about(message, user):
@@ -1117,6 +1123,7 @@ def handle_admin_message(message):
             send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI first.")
             return
         try:
+            _remove_gridfs_media(_start_media_record())
             mongo_db.settings.delete_many({"_id": {"$in": ["start_message", "start_caption", "start_media", "start_buttons"]}})
             send_text(chat_id, "✅ Built-in default /start message is now active.")
         except Exception:
@@ -1224,7 +1231,7 @@ def handle_admin_message(message):
                 send_text(chat_id, "Could not save the caption. Please try again.")
             return
         if kind == "media":
-            media_keys = ("photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker")
+            media_keys = ("photo", "video", "document", "animation", "audio")
             if not any(message.get(key) for key in media_keys):
                 send_text(chat_id, "Please send a supported media file.")
                 return
@@ -1253,12 +1260,15 @@ def handle_admin_message(message):
                 send_text(chat_id, "Button text must contain 1–64 characters. Please try again.")
                 return
             slot = int(setup["slot"])
-            _save_start_button(slot, {"text": value, "url": "", "enabled": False})
+            if not _save_start_button(slot, {"text": value, "url": "", "enabled": False}):
+                send_text(chat_id, "Could not save the button text. Please try again.")
+                return
             setup["step"], setup["button_text"] = "url", value
             _delete_user_input(message)
             tg("editMessageText", {"chat_id": setup["chat_id"], "message_id": setup["message_id"],
                 "text": _start_prompt_text("button", slot, "url"), "parse_mode": "HTML",
-                "disable_web_page_preview": True})
+                "disable_web_page_preview": True,
+                "reply_markup": {"inline_keyboard": [[{"text": "ᴄᴀɴᴄᴇʟ", "callback_data": "startcfg:main"}]]}})
             return
         if kind == "button" and setup.get("step") == "url":
             from urllib.parse import urlparse
@@ -1453,7 +1463,8 @@ def handle_callback_query(callback):
         elif action == "caption_edit":
             start_setup_pending[user_id] = {"kind": "caption", "chat_id": chat_id, "message_id": message_id}
             tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
-                "text": _start_prompt_text("caption"), "parse_mode": "HTML", "disable_web_page_preview": True})
+                "text": _start_prompt_text("caption"), "parse_mode": "HTML", "disable_web_page_preview": True,
+                "reply_markup": {"inline_keyboard": [[{"text": "ᴄᴀɴᴄᴇʟ", "callback_data": "startcfg:main"}]]}})
         elif action == "caption_show":
             import html
             import re
@@ -1472,7 +1483,8 @@ def handle_callback_query(callback):
         elif action == "media_edit":
             start_setup_pending[user_id] = {"kind": "media", "chat_id": chat_id, "message_id": message_id}
             tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
-                "text": _start_prompt_text("media"), "parse_mode": "HTML", "disable_web_page_preview": True})
+                "text": _start_prompt_text("media"), "parse_mode": "HTML", "disable_web_page_preview": True,
+                "reply_markup": {"inline_keyboard": [[{"text": "ᴄᴀɴᴄᴇʟ", "callback_data": "startcfg:main"}]]}})
         elif action == "media_remove":
             old_media = _start_media_record()
             if mongo_ready:
@@ -1498,7 +1510,8 @@ def handle_callback_query(callback):
                                                 "chat_id": chat_id, "message_id": message_id}
                 tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
                     "text": _start_prompt_text("button", slot, "text"), "parse_mode": "HTML",
-                    "disable_web_page_preview": True})
+                    "disable_web_page_preview": True,
+                    "reply_markup": {"inline_keyboard": [[{"text": "ᴄᴀɴᴄᴇʟ", "callback_data": "startcfg:main"}]]}})
         elif action == "close":
             _clear_start_setup(user_id)
             tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
