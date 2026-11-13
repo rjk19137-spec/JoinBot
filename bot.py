@@ -908,7 +908,7 @@ def _migrate_legacy_start_settings():
 
 def _start_button_keyboard():
     buttons = _start_button_records()
-    rows = []
+    rows = [[{"text": "ᴀʙᴏᴜᴛ", "callback_data": "about:open"}]]
     for base in (0, 2):
         row = []
         for index in range(base, base + 2):
@@ -917,7 +917,6 @@ def _start_button_keyboard():
                 row.append({"text": _small_caps(item["text"]), "url": str(item["url"])})
         if row:
             rows.append(row)
-    rows.append([{"text": "ᴀʙᴏᴜᴛ", "callback_data": "about:open"}])
     return {"inline_keyboard": rows}
 
 
@@ -946,7 +945,6 @@ def _start_settings_keyboard(page="main"):
             state = "🟢" if item.get("enabled") and item.get("url") else "🔴"
             row.append({"text": f"ʙᴜᴛᴛᴏɴ {index + 1} {state}", "callback_data": f"startcfg:button:{index + 1}"})
         rows.append(row)
-    rows.append([{"text": "ʙᴀᴄᴋ", "callback_data": "startcfg:close"}])
     return {"inline_keyboard": rows}
 
 
@@ -963,7 +961,9 @@ def _start_panel_text(page="main"):
     for index in range(4):
         item = buttons[index] if index < len(buttons) and isinstance(buttons[index], dict) else {}
         enabled = bool(item.get("enabled") and item.get("url"))
-        states.append(f"<i>Button {index + 1}: <b><i>{'🟢 ' + html.escape(_small_caps(item.get("text"))) if enabled else '🔴 Disabled'}</i></b></i>")
+        button_label = html.escape(_small_caps(item.get("text") or f"Button {index + 1}"))
+        button_state = "🟢 ᴇɴᴀʙʟᴇᴅ" if enabled else "🔴 ᴅɪsᴀʙʟᴇᴅ"
+        states.append(f"<i>{button_label}: <b><i>{button_state}</i></b></i>")
     return ("<i>✦ <b><i>sᴛᴀʀᴛ ᴍᴇssᴀɢᴇ sᴇᴛᴛɪɴɢs</i></b>\n\n"
             f"<i>Caption: <b><i>{caption_state}</i></b></i>\n<i>Media: <b><i>{media_state}</i></b></i>\n\n"
             "<b><i>ʙᴜᴛᴛᴏɴ sᴛᴀᴛᴜs</i></b>\n" + "\n".join(states) +
@@ -1062,14 +1062,14 @@ def _default_about_text():
 
 
 def _with_about_button(reply_markup, callback_data="about:open"):
-    """Append stateless About navigation after the configured Start buttons."""
+    """Place stateless About navigation above the two fixed custom-button rows."""
     markup = dict(reply_markup or {})
     rows = [list(row) for row in (markup.get("inline_keyboard") or []) if isinstance(row, list)]
     rows = [[button for button in row if not (
         isinstance(button, dict) and button.get("callback_data") in {"about:open", "about:back"}
     )] for row in rows]
     rows = [row for row in rows if row]
-    markup["inline_keyboard"] = [*rows, [{"text": "ᴀʙᴏᴜᴛ", "callback_data": callback_data}]]
+    markup["inline_keyboard"] = [[{"text": "ᴀʙᴏᴜᴛ", "callback_data": callback_data}], *rows]
     return markup
 
 
@@ -1086,8 +1086,8 @@ def _about_page_keyboard(callback_data="about:back"):
 def _start_keyboard_for_edit(callback_data="about:open"):
     """Rebuild current Start buttons; About navigation has no database state."""
     rows = [list(row) for row in _start_button_keyboard().get("inline_keyboard", [])]
-    if rows and rows[-1] and rows[-1][0].get("callback_data") == "about:open":
-        rows[-1][0]["callback_data"] = callback_data
+    if rows and rows[0] and rows[0][0].get("callback_data") == "about:open":
+        rows[0][0]["callback_data"] = callback_data
     return {"inline_keyboard": rows}
 
 
