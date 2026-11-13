@@ -1320,6 +1320,12 @@ def _start_user_keyboard():
 
 
 def send_text(chat_id, text, **kwargs):
+    # Keep all unformatted bot prompts consistently italic without altering
+    # messages that already use Telegram HTML or formatting entities.
+    if "parse_mode" not in kwargs and not kwargs.get("entities"):
+        import html
+        text = "<i>" + html.escape(str(text or "")) + "</i>"
+        kwargs["parse_mode"] = "HTML"
     payload = {"chat_id": int(chat_id), "text": text}
     payload.update(kwargs)
     return tg("sendMessage", payload)
