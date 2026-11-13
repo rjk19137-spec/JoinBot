@@ -1266,6 +1266,12 @@ def handle_admin_message(message):
         if is_global_admin(user_id):
             _cancel_start_setup(user_id)
         _send_saved_start(chat_id, user)
+        threading.Thread(
+            target=_record_start_activity,
+            args=(user_id,),
+            daemon=True,
+            name=f"start-record-{user_id}",
+        ).start()
         return
     if not is_global_admin(user_id):
         return
@@ -1278,13 +1284,6 @@ def handle_admin_message(message):
         broadcast_pending.discard(user_id)
         _delete_user_input(message)
         _send_owner_commands_panel(chat_id, user_id)
-        return
-        threading.Thread(
-            target=_record_start_activity,
-            args=(user_id,),
-            daemon=True,
-            name=f"start-record-{user_id}",
-        ).start()
         return
     if command == "/setstart":
         _migrate_legacy_start_settings()
