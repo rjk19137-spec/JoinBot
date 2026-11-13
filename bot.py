@@ -1978,7 +1978,6 @@ def configure_bot_commands():
         {"command": "start", "description": "Start the Adventure ✨"},
     ]
     admin_commands = public_commands + [
-        {"command": "commands", "description": "Open the owner command panel"},
         {"command": "setstart", "description": "Configure the Start message"},
         {"command": "default", "description": "Restore the default Start message"},
         {"command": "joinmessage", "description": "Configure the Join Message"},
@@ -1986,6 +1985,7 @@ def configure_bot_commands():
         {"command": "broadcast", "description": "Broadcast a message to users"},
         {"command": "stats", "description": "View bot statistics"},
         {"command": "cancel", "description": "Cancel the current setup"},
+        {"command": "commands", "description": "Open the owner command panel"},
     ]
 
     # Keep the public menu minimal; admin commands are exposed only to configured admins.
