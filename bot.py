@@ -1681,7 +1681,8 @@ def handle_callback_query(callback):
     message = callback.get("message") or {}
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
-    if (data not in {"startcfg:caption_show", "startcfg:caption_default", "startcfg:media_remove", "startcfg:about_toggle"}
+    if (data not in {"about:open", "startcfg:caption_show", "startcfg:caption_default",
+                      "startcfg:media_remove", "startcfg:about_toggle"}
             and not data.startswith("startcfg:button:")):
         tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
     if data in {"about:open", "about:back"}:
@@ -1690,6 +1691,7 @@ def handle_callback_query(callback):
                 "text": "About is currently disabled.", "show_alert": True})
             return
         if data == "about:open":
+            tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
             result = _edit_start_message_to_about(message, user)
         else:
             result = _edit_start_message_back(message, user)
@@ -1769,6 +1771,8 @@ def handle_callback_query(callback):
         elif action.startswith("button:"):
             slot = int(action.split(":", 1)[1])
             if not 1 <= slot <= 4:
+                tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
+                    "text": "Invalid button slot.", "show_alert": True})
                 return
             buttons = list(_start_button_records())
             while len(buttons) < 4:
@@ -1791,6 +1795,7 @@ def handle_callback_query(callback):
                 start_setup_pending[user_id] = {"kind": "button", "step": "text", "slot": slot,
                                                 "chat_id": chat_id, "message_id": message_id}
                 _edit_start_setup_prompt(start_setup_pending[user_id], _start_prompt_text("button", slot, "text"))
+                tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
         return
 
     if data.startswith("joincfg:"):
