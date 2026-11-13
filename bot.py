@@ -53,6 +53,7 @@ start_setup_pending = {}
 legacy_start_migration_checked = False
 broadcast_pending = set()
 owner_commands_panels = {}
+start_settings_panels = {}
 joinmessage_lock = threading.Lock()
 startmessage_lock = threading.Lock()
 started_at = time.time()
@@ -981,11 +982,11 @@ def _edit_start_panel(chat_id, message_id, page="main"):
 
 def _start_prompt_text(kind, slot=None, step=None):
     variables = (
-        "\n\n<b>Available variables</b>\n"
+        "\n\n<i><b>Available variables</b>\n"
         "<code>{user_name}</code> — your Telegram display name\n"
         "<code>{mention}</code> — your clickable Telegram mention\n"
         "<code>{bot_name}</code> — the bot's display name\n"
-        "<code>{bot_mention}</code> — the bot's clickable profile link"
+        "<code>{bot_mention}</code> — the bot's clickable profile link</i>"
     )
     if kind == "caption":
         return "<i>Send The New Caption text.</i>" + variables
@@ -1329,10 +1330,8 @@ def is_global_admin(user_id):
 
 
 def _send_owner_commands_panel(chat_id, user_id):
-    """Replace the previous in-memory owner command panel without database writes."""
+    """Send the fresh command panel first, then clean up the previous panel."""
     previous_message_id = owner_commands_panels.get(int(user_id))
-    if previous_message_id:
-        tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(previous_message_id)}, timeout=8)
     panel_text = (
         "<i>✦ <b>ᴏᴡɴᴇʀ ᴄᴏᴍᴍᴀɴᴅs</b>\n\n"
         "<b>/setstart</b> — Configure the Start message\n"
@@ -1348,6 +1347,8 @@ def _send_owner_commands_panel(chat_id, user_id):
     sent = (result or {}).get("result") or {}
     if result and result.get("ok") and sent.get("message_id"):
         owner_commands_panels[int(user_id)] = int(sent["message_id"])
+        if previous_message_id and int(previous_message_id) != int(sent["message_id"]):
+            tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(previous_message_id)}, timeout=8)
     else:
         owner_commands_panels.pop(int(user_id), None)
     return result
@@ -1382,8 +1383,8 @@ def handle_admin_message(message):
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         broadcast_pending.discard(user_id)
-        _delete_user_input(message)
         _send_owner_commands_panel(chat_id, user_id)
+        _delete_user_input(message)
         return
     if command == "/setstart":
         _migrate_legacy_start_settings()
@@ -1393,8 +1394,18 @@ def handle_admin_message(message):
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         broadcast_pending.discard(user_id)
-        send_text(chat_id, _start_panel_text("main"), parse_mode="HTML",
-                  reply_markup=_start_settings_keyboard("main"), disable_web_page_preview=True)
+        previous_panel = start_settings_panels.get(int(user_id))
+        if previous_panel:
+            edited = _edit_start_panel(chat_id, previous_panel, "main")
+            if edited and edited.get("ok"):
+                _delete_user_input(message)
+                return
+        sent_panel = send_text(chat_id, _start_panel_text("main"), parse_mode="HTML",
+                                reply_markup=_start_settings_keyboard("main"), disable_web_page_preview=True)
+        sent_message = (sent_panel or {}).get("result") or {}
+        if sent_panel and sent_panel.get("ok") and sent_message.get("message_id"):
+            start_settings_panels[int(user_id)] = int(sent_message["message_id"])
+        _delete_user_input(message)
         return
     if command == "/default":
         _cancel_start_setup(user_id)
@@ -1522,7 +1533,8 @@ def handle_admin_message(message):
             }):
                 _delete_user_input(message)
                 _clear_start_setup(user_id)
-                _edit_start_panel(setup["chat_id"], setup["message_id"], "caption")
+                _edit_start_panel(setup["chat_id"], setup["message_id"], "caption",
+                                  "✨ Successfully Updated New Start Message Caption.")
             else:
                 _delete_user_input(message)
                 _edit_start_setup_prompt(setup, "<i>Could not save the caption. Please try again.</i>" + _start_prompt_text("caption"))
@@ -1741,7 +1753,8 @@ def handle_callback_query(callback):
     message = callback.get("message") or {}
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
-    if data not in {"startcfg:caption_show", "startcfg:caption_default", "startcfg:media_remove"}:
+    if (data not in {"startcfg:caption_show", "startcfg:caption_default", "startcfg:media_remove", "startcfg:about_toggle"}
+            and not data.startswith("startcfg:button:")):
         tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
     if data in {"about:open", "about:back"}:
         if data == "about:open" and not _about_enabled():
@@ -1767,6 +1780,7 @@ def handle_callback_query(callback):
             enabled = not _about_enabled()
             if _db_set("about_enabled", {"enabled": enabled}):
                 _edit_start_panel(chat_id, message_id, "main")
+                tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
             else:
                 tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
                     "text": "Could not update About availability.", "show_alert": True})
@@ -1837,6 +1851,7 @@ def handle_callback_query(callback):
                 if saved:
                     _clear_start_setup(user_id)
                     _edit_start_panel(chat_id, message_id, "buttons")
+                    tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
                 else:
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
                         "text": "Could not update this button. Please try again.", "show_alert": True})
