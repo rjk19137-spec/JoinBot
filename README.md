@@ -14,7 +14,8 @@ Telegram join-request automation bot.
 - `/start`: shows the configured welcome media, caption, and inline buttons.
 
 **Owner commands**
-- `/default`: restores the built-in Start post.
+- `/setstart`: opens the editable Start settings panel.
+- `/default`: restores all built-in Start values and removes manually saved Start caption, media, and button settings.
 - `/joinmessage`: opens Join Message settings to set, preview, or remove the post sent after successful join-request approval.
 - `/empty`: removes the saved Join Message only; it does not clear the Start post.
 - `/stats`: shows live counters, registered users, and service uptime.
@@ -31,9 +32,11 @@ For the `/start` message configured through `/setstart`:
 Every configured Start post automatically receives a dedicated `About` button in the first inline-keyboard row. Tapping About edits that exact Start message in place to show the About page; while About is open, the keyboard contains only the `ʙᴀᴄᴋ` button. Tapping Back edits the same message back to its original Start text/caption and restores the About button and every other configured Start button. The original media is preserved throughout. This About/Back navigation is stateless: it reads the saved Start template when needed and does not create or update any database record for the page, message ID, or navigation state. Telegram does not provide a fixed-width setting for inline buttons.
 
 
-The `/setstart` panel includes Start setup, Start preview, Help preview, default restore, and a shortcut to Join Message settings. The `/joinmessage` panel supports setting, previewing, and removing the post sent after successful approval.
+The `/setstart` command opens one editable owner panel. Its Caption page supports Add/Edit, Show (a Telegram popup), Default, and Back. Its Media page supports Add/Edit and, only when custom media exists, Remove. The main page shows the live status of four fixed URL-button slots. Button 1 and Button 2 occupy the first row; Button 3 and Button 4 occupy the second row. Each slot is configured by entering its button text first and its URL second. Disabling an enabled slot deletes its saved text and URL. A row with only one enabled button contains that single button.
 
-The built-in About page displays the bot name, creator, owner, anime link, and version. The bot name links to the bot's own Telegram profile, and `Lexi Anime` links to `http://t.me/lexianime`. The About text is bold, and Telegram link previews are disabled for text messages.
+The active Start caption, media, and button configuration is saved in MongoDB only when manually changed. If a value is not customized, the bot uses its built-in code default. Removing custom media restores the bundled default image. The panel edits the same message for navigation and prompts; incoming setup messages are deleted after successful processing. Caption variables are `{user_name}`, `{mention}`, `{bot_name}`, and `{bot_mention}`. Each is shown separately in monospace in the caption prompt. `{mention}` is a clickable mention, `{bot_mention}` links to the bot profile, and `{user_name}` / `{bot_name}` are plain names.
+
+The About page content is maintained in the root-level `about.py` file. Its existing copy is unchanged in this update. The About button is appended after the two custom-button rows, and About/Back edits the same Start message without creating database records. The About page shows only the small-caps Back button. About content changes can be made in `about.py` without editing the rest of the bot.
 
 For `/joinmessage`:
 - `{mention}`: clickable mention of the user whose request was approved.
@@ -44,7 +47,7 @@ Text variables are rendered as HTML so standard Telegram bold, italic, links and
 
 ## Default /start image
 
-The built-in welcome image is loaded from `assets/default_start.jpg`.
+The built-in Start image is loaded from `assets/default_start.jpg` when no custom media is saved.
 
 To change it:
 1. Prepare your new image as a JPEG file.
