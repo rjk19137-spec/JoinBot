@@ -1,4 +1,5 @@
 import os
+from about import build_about_text
 import time
 import threading
 import logging
@@ -34,6 +35,7 @@ poller_started = False
 poller_lock = threading.Lock()
 joinmessage_pending = set()
 startmessage_pending = set()
+start_setup_pending = {}
 broadcast_pending = set()
 joinmessage_lock = threading.Lock()
 startmessage_lock = threading.Lock()
@@ -88,8 +90,8 @@ def tg(method, payload=None, timeout=35):
             log.warning("Telegram API rejected method=%s elapsed=%.2fs: %s", method, elapsed, result.get("description"))
         return result
     except Exception as exc:
-        log.exception("Telegram API error for %s after %.2fs: %s", method, time.monotonic() - started, exc)
-        return {"ok": False, "description": str(exc)}
+        log.error("Telegram API transport error for %s after %.2fs: %s", method, time.monotonic() - started, str(exc).replace(BOT_TOKEN, "[REDACTED]"))
+        return {"ok": False, "description": "Telegram API request failed"}
 
 
 def send_chat_action(chat_id, action="typing"):
@@ -772,17 +774,123 @@ def _message_metadata(message):
     return metadata
 
 
-def _start_settings_keyboard():
-    return {
-        "inline_keyboard": [
-            [{"text": "Set /start Message", "callback_data": "startcfg:set_start"}],
-            [
-                {"text": "Preview /start", "callback_data": "startcfg:preview_start"},
-            ],
-            [{"text": "Restore Default /start", "callback_data": "startcfg:reset"}],
-            [{"text": "Join Message Settings", "callback_data": "joincfg:open"}],
-        ]
-    }
+def _start_caption_record():
+    return _db_get("start_caption")
+
+
+def _start_media_record():
+    return _db_get("start_media")
+
+
+def _start_button_records():
+    doc = _db_get("start_buttons") or {}
+    value = doc.get("buttons") or []
+    return value if isinstance(value, list) else []
+
+
+def _start_button_keyboard():
+    buttons = _start_button_records()
+    rows = []
+    for base in (0, 2):
+        row = []
+        for index in range(base, base + 2):
+            item = buttons[index] if index < len(buttons) and isinstance(buttons[index], dict) else {}
+            if item.get("enabled") and item.get("text") and item.get("url"):
+                row.append({"text": str(item["text"]), "url": str(item["url"])})
+        if row:
+            rows.append(row)
+    rows.append([{"text": "ᴀʙᴏᴜᴛ", "callback_data": "about:open"}])
+    return {"inline_keyboard": rows}
+
+
+def _start_settings_keyboard(page="main"):
+    caption, media, buttons = _start_caption_record(), _start_media_record(), _start_button_records()
+    if page == "caption":
+        return {"inline_keyboard": [
+            [{"text": "ᴇᴅɪᴛ" if caption else "➕ ᴀᴅᴅ", "callback_data": "startcfg:caption_edit"},
+             {"text": "sʜᴏᴡ", "callback_data": "startcfg:caption_show"}],
+            [{"text": "ᴅᴇғᴀᴜʟᴛ", "callback_data": "startcfg:caption_default"}],
+            [{"text": "ʙᴀᴄᴋ", "callback_data": "startcfg:main"}],
+        ]}
+    if page == "media":
+        row = [{"text": "ᴇᴅɪᴛ" if media else "➕ ᴀᴅᴅ", "callback_data": "startcfg:media_edit"}]
+        if media:
+            row.append({"text": "ʀᴇᴍᴏᴠᴇ", "callback_data": "startcfg:media_remove"})
+        return {"inline_keyboard": [row, [{"text": "ʙᴀᴄᴋ", "callback_data": "startcfg:main"}]]}
+    rows = [[{"text": "ᴄᴀᴘᴛɪᴏɴ", "callback_data": "startcfg:caption"},
+             {"text": "ᴍᴇᴅɪᴀ", "callback_data": "startcfg:media"}]]
+    for index in range(4):
+        item = buttons[index] if index < len(buttons) and isinstance(buttons[index], dict) else {}
+        state = "🟢" if item.get("enabled") and item.get("url") else "🔴"
+        rows.append([{"text": f"ʙᴜᴛᴛᴏɴ {index + 1} {state}", "callback_data": f"startcfg:button:{index + 1}"}])
+    rows.append([{"text": "ʙᴀᴄᴋ", "callback_data": "startcfg:close"}])
+    return {"inline_keyboard": rows}
+
+
+def _start_panel_text(page="main"):
+    caption, media, buttons = _start_caption_record(), _start_media_record(), _start_button_records()
+    caption_state = "🟢 ᴀᴅᴅᴇᴅ" if caption and caption.get("text") is not None else "🔴 ᴅᴇғᴀᴜʟᴛ"
+    media_state = "🟢 ᴀᴅᴅᴇᴅ" if media and media.get("content_type") else "🔴 ᴅᴇғᴀᴜʟᴛ"
+    if page == "caption":
+        return "<i>✦ <b><i>ᴄᴀᴘᴛɪᴏɴ sᴇᴛᴛɪɴɢs</i></b>\n\nStatus: <b><i>{}</i></b>\nEdit, show, or restore the built-in caption.</i>".format(caption_state)
+    if page == "media":
+        return "<i>✦ <b><i>ᴍᴇᴅɪᴀ sᴇᴛᴛɪɴɢs</i></b>\n\nStatus: <b><i>{}</i></b>\nAdd or replace custom media. Removing it restores the built-in image.</i>".format(media_state)
+    states = []
+    for index in range(4):
+        item = buttons[index] if index < len(buttons) and isinstance(buttons[index], dict) else {}
+        enabled = bool(item.get("enabled") and item.get("url"))
+        states.append(f"<i>Button {index + 1}: <b><i>{'🟢 ' + str(item.get('text')) if enabled else '🔴 Disabled'}</i></b></i>")
+    return ("<i>✦ <b><i>sᴛᴀʀᴛ ᴍᴇssᴀɢᴇ sᴇᴛᴛɪɴɢs</i></b>\n\n"
+            f"<i>Caption: <b><i>{caption_state}</i></b></i>\n<i>Media: <b><i>{media_state}</i></b></i>\n\n"
+            "<b><i>ʙᴜᴛᴛᴏɴ sᴛᴀᴛᴜs</i></b>\n" + "\n".join(states) +
+            "\n\n<i>Choose a section or button slot to configure it.</i>")
+
+
+def _edit_start_panel(chat_id, message_id, page="main"):
+    return tg("editMessageText", {
+        "chat_id": int(chat_id), "message_id": int(message_id),
+        "text": _start_panel_text(page), "parse_mode": "HTML",
+        "reply_markup": _start_settings_keyboard(page), "disable_web_page_preview": True,
+    })
+
+
+def _start_prompt_text(kind, slot=None, step=None):
+    variables = ("\n\n<b>Available variables</b>\n<code>{user_name}</code>\n"
+                 "<code>{mention}</code>\n<code>{bot_name}</code>\n<code>{bot_mention}</code>")
+    if kind == "caption":
+        return "<i>Send the new Start caption as a text message.</i>" + variables
+    if kind == "media":
+        return "<i>Send the media file for the Start message now.</i>"
+    if step == "url":
+        return f"<i>Button {slot} text saved. Now send its full http:// or https:// URL.</i>"
+    return f"<i>Send the text for Button {slot}.</i>"
+
+
+def _clear_start_setup(user_id):
+    start_setup_pending.pop(int(user_id), None)
+
+
+def _delete_user_input(message):
+    chat_id, message_id = (message.get("chat") or {}).get("id"), message.get("message_id")
+    if chat_id and message_id:
+        tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(message_id)}, timeout=8)
+
+
+def _save_start_button(slot, value):
+    buttons = list(_start_button_records())
+    while len(buttons) < 4:
+        buttons.append({})
+    buttons[slot - 1] = value
+    return _replace_settings_document("start_buttons", {"buttons": buttons})
+
+
+def _remove_gridfs_media(doc):
+    media_id = (doc or {}).get("mongo_media_id")
+    if media_id and media_bucket:
+        try:
+            media_bucket.delete(ObjectId(media_id))
+        except Exception:
+            log.warning("Could not remove replaced Start media from GridFS")
 
 
 def _join_settings_keyboard():
@@ -795,57 +903,20 @@ def _join_settings_keyboard():
     }
 
 
-DEFAULT_ABOUT = (
-    "<b>✨ ᴀʙᴏᴜᴛ ᴍᴇ</b>\n\n"
-    "<b>JoinBot helps channel and group owners manage incoming join requests automatically. "
-    "It is designed to make joining easier for members and reduce manual work for administrators.</b>\n\n"
-    "<b>ʜᴏᴡ ᴛᴏ ᴜsᴇ</b>\n"
-    "<b>1. Add JoinBot to your channel or group.</b>\n"
-    "<b>2. Promote it to administrator.</b>\n"
-    "<b>3. Give it the Invite Users / Add Members permission.</b>\n"
-    "<b>4. Turn on join requests in your channel or group.</b>\n\n"
-    "<b>ғᴏʀ ᴍᴇᴍʙᴇʀs</b>\n"
-    "<b>Open the channel or group invite link and submit a join request. "
-    "JoinBot will approve the request automatically when it has the required access.</b>\n\n"
-    "<b>ᴘʟᴇᴀsᴇ ɴᴏᴛᴇ</b>\n"
-    "<b>The bot must remain an administrator with the required permission. "
-    "If a request is not approved, contact the channel or group administrator.</b>\n\n"
-    "<b>✦ Simple joining. Less manual work.</b>\n\n"
-    "<b>✦ ɪɴғᴏʀᴍᴀᴛɪᴏɴ</b>\n"
-    "<b>➤ ɴᴀᴍᴇ :        {bot_mention}</b>\n"
-    "<b>➤ ᴄʀᴇᴀᴛᴏʀ :  ʏᴜᴛᴀ</b>\n"
-    "<b>➤ ᴏᴡɴᴇʀ :      𝓚𝔂𝓸ᴋᴏ</b>\n"
-    "<b>➤ ᴍᴀᴅᴇ ғᴏʀ : {anime}</b>\n"
-    "<b>➤ ᴠᴇʀsɪᴏɴ :    ✧ ᴠ 0.1 ⚡</b>"
-)
-
-
 def _default_about_text():
-    """Resolve the bot profile and anime links for the built-in About page."""
-    return _replace_vars_html(DEFAULT_ABOUT, {}).replace(
-        "{anime}", '<a href="http://t.me/lexianime">Lexi Anime</a>'
-    )
+    """Render the About copy owned exclusively by about.py."""
+    return build_about_text(_bot_mention())
 
 
 def _with_about_button(reply_markup, callback_data="about:open"):
-    """Add the About control first while preserving every configured button below."""
+    """Append stateless About navigation after the configured Start buttons."""
     markup = dict(reply_markup or {})
     rows = [list(row) for row in (markup.get("inline_keyboard") or []) if isinstance(row, list)]
-    remaining = []
-    for row in rows:
-        filtered = [
-            button for button in row
-            if not (
-                isinstance(button, dict)
-                and button.get("callback_data") in {"about:open", "about:back"}
-            )
-        ]
-        if filtered:
-            remaining.append(filtered)
-    markup["inline_keyboard"] = [[{
-        "text": "About",
-        "callback_data": callback_data
-    }], *remaining]
+    rows = [[button for button in row if not (
+        isinstance(button, dict) and button.get("callback_data") in {"about:open", "about:back"}
+    )] for row in rows]
+    rows = [row for row in rows if row]
+    markup["inline_keyboard"] = [*rows, [{"text": "ᴀʙᴏᴜᴛ", "callback_data": callback_data}]]
     return markup
 
 
@@ -860,9 +931,11 @@ def _about_page_keyboard(callback_data="about:back"):
 
 
 def _start_keyboard_for_edit(callback_data="about:open"):
-    """Rebuild the original Start keyboard from its saved template (read-only)."""
-    doc = _db_get("start_message")
-    return _with_about_button(doc.get("reply_markup") if doc else None, callback_data)
+    """Rebuild current Start buttons; About navigation has no database state."""
+    rows = [list(row) for row in _start_button_keyboard().get("inline_keyboard", [])]
+    if rows and rows[-1] and rows[-1][0].get("callback_data") == "about:open":
+        rows[-1][0]["callback_data"] = callback_data
+    return {"inline_keyboard": rows}
 
 
 def _start_content_for_edit(user):
@@ -943,37 +1016,55 @@ def _edit_start_message_back(message, user):
 
 
 def _send_saved_start(chat_id, user):
-    # A custom /start message replaces the built-in default completely.
-    # Only the built-in default includes the bundled welcome image.
-    doc = _db_get("start_message")
-    if doc and doc.get("content_type"):
-        configured = dict(doc)
-        configured["reply_markup"] = _with_about_button(doc.get("reply_markup"))
-        return _copy_saved_message(configured, chat_id, user)
+    """Send the active caption/media configuration and the four fixed URL button slots."""
+    caption_doc, media_doc = _start_caption_record(), _start_media_record()
+    keyboard = _start_user_keyboard()
+    if caption_doc and caption_doc.get("text") is not None:
+        caption, entities = _replace_vars_with_entities(
+            caption_doc.get("text") or "", caption_doc.get("entities") or [], user, None
+        )
+        parse_mode = None
+    else:
+        caption, entities, parse_mode = _replace_vars_html(DEFAULT_START, user), None, "HTML"
 
-    text = _replace_vars_html(DEFAULT_START, user)
+    if media_doc and media_doc.get("content_type"):
+        configured = dict(media_doc)
+        configured.update({"reply_markup": keyboard, "caption": caption, "caption_entities": entities, "text": None})
+        if parse_mode:
+            configured["caption_entities"] = None
+            configured["caption_parse_mode"] = parse_mode
+        result = _copy_saved_message(configured, chat_id, user, override_text=caption,
+                                     override_parse_mode=parse_mode)
+        return result
+
     image_path = os.path.join(os.path.dirname(__file__), "assets", "default_start.jpg")
     if os.path.isfile(image_path):
         try:
+            data = {"chat_id": str(int(chat_id)), "caption": caption,
+                    "reply_markup": __import__("json").dumps(keyboard, ensure_ascii=False)}
+            if parse_mode:
+                data["parse_mode"] = parse_mode
+            elif entities:
+                data["caption_entities"] = __import__("json").dumps(entities, ensure_ascii=False)
             with open(image_path, "rb") as photo:
                 response = requests.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-                    data={
-                        "chat_id": str(int(chat_id)),
-                        "caption": text,
-                        "parse_mode": "HTML",
-                        "reply_markup": __import__("json").dumps(_with_about_button(None)),
-                    },
-                    files={"photo": ("default_start.jpg", photo, "image/jpeg")},
-                    timeout=25,
+                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto", data=data,
+                    files={"photo": ("default_start.jpg", photo, "image/jpeg")}, timeout=25,
                 )
             result = response.json()
             if result.get("ok"):
                 return result
-            log.error("Default /start photo send failed: %s", result.get("description"))
+            log.error("Default Start image send failed: %s", result.get("description"))
         except Exception:
-            log.exception("Default /start photo send failed; falling back to text")
-    return send_text(chat_id, text, parse_mode="HTML", disable_web_page_preview=True, reply_markup=_with_about_button(None))
+            log.exception("Default Start image send failed; falling back to text")
+    if parse_mode:
+        return send_text(chat_id, caption, parse_mode="HTML", disable_web_page_preview=True, reply_markup=keyboard)
+    return tg("sendMessage", {"chat_id": int(chat_id), "text": caption, "entities": entities or [],
+                              "disable_web_page_preview": True, "reply_markup": keyboard})
+
+
+def _start_user_keyboard():
+    return _start_button_keyboard()
 
 
 def send_text(chat_id, text, **kwargs):
@@ -1007,20 +1098,14 @@ def handle_admin_message(message):
     if not is_global_admin(user_id):
         return
     if command == "/setstart":
+        _clear_start_setup(user_id)
         with startmessage_lock:
             startmessage_pending.discard(user_id)
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         broadcast_pending.discard(user_id)
-        send_text(
-            chat_id,
-            "<b>START MESSAGE SETTINGS</b>\n\n"
-            "Choose an action below. Your saved post can contain text or supported media, a caption, formatting, and inline buttons. "
-            "The About button is inserted as the first button row; your own buttons stay underneath.\n\n"
-            "Send <code>/cancel</code> to stop an active setup.",
-            parse_mode="HTML",
-            reply_markup=_start_settings_keyboard(),
-        )
+        send_text(chat_id, _start_panel_text("main"), parse_mode="HTML",
+                  reply_markup=_start_settings_keyboard("main"), disable_web_page_preview=True)
         return
     if command == "/default":
         with startmessage_lock:
@@ -1032,7 +1117,7 @@ def handle_admin_message(message):
             send_text(chat_id, "MongoDB is unavailable. Configure MONGODB_URI first.")
             return
         try:
-            mongo_db.settings.delete_one({"_id": "start_message"})
+            mongo_db.settings.delete_many({"_id": {"$in": ["start_message", "start_caption", "start_media", "start_buttons"]}})
             send_text(chat_id, "✅ Built-in default /start message is now active.")
         except Exception:
             log.exception("Could not restore default /start message")
@@ -1078,6 +1163,10 @@ def handle_admin_message(message):
         )
         return
     if command == "/cancel":
+        setup = start_setup_pending.get(user_id)
+        _clear_start_setup(user_id)
+        if setup:
+            _edit_start_panel(setup["chat_id"], setup["message_id"], "main")
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         with startmessage_lock:
@@ -1118,6 +1207,74 @@ def handle_admin_message(message):
         else:
             send_text(chat_id, "Please send a normal Telegram message to broadcast, or use /cancel.")
         return
+
+    setup = start_setup_pending.get(user_id)
+    if setup:
+        kind = setup.get("kind")
+        if kind == "caption":
+            if message.get("text") is None:
+                send_text(chat_id, "Please send the caption as a text message.")
+                return
+            if _replace_settings_document("start_caption", {"text": message.get("text", ""),
+                                                              "entities": message.get("entities") or []}):
+                _delete_user_input(message)
+                _clear_start_setup(user_id)
+                _edit_start_panel(setup["chat_id"], setup["message_id"], "caption")
+            else:
+                send_text(chat_id, "Could not save the caption. Please try again.")
+            return
+        if kind == "media":
+            media_keys = ("photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker")
+            if not any(message.get(key) for key in media_keys):
+                send_text(chat_id, "Please send a supported media file.")
+                return
+            if not _message_metadata_precheck(message):
+                send_text(chat_id, "Media must be 10 MiB or smaller. Please try again.")
+                return
+            metadata = _message_metadata(message)
+            if not metadata or metadata.get("content_type") == "text":
+                send_text(chat_id, "Could not save this media. Please try another file.")
+                return
+            metadata["caption"] = None
+            metadata["caption_entities"] = None
+            previous = _start_media_record()
+            if _replace_settings_document("start_media", metadata):
+                _remove_gridfs_media(previous)
+                _delete_user_input(message)
+                _clear_start_setup(user_id)
+                _edit_start_panel(setup["chat_id"], setup["message_id"], "media")
+            else:
+                _remove_gridfs_media(metadata)
+                send_text(chat_id, "Could not save the media. Please try again.")
+            return
+        if kind == "button" and setup.get("step") == "text":
+            value = str(message.get("text") or "").strip()
+            if not value or len(value) > 64:
+                send_text(chat_id, "Button text must contain 1–64 characters. Please try again.")
+                return
+            slot = int(setup["slot"])
+            _save_start_button(slot, {"text": value, "url": "", "enabled": False})
+            setup["step"], setup["button_text"] = "url", value
+            _delete_user_input(message)
+            tg("editMessageText", {"chat_id": setup["chat_id"], "message_id": setup["message_id"],
+                "text": _start_prompt_text("button", slot, "url"), "parse_mode": "HTML",
+                "disable_web_page_preview": True})
+            return
+        if kind == "button" and setup.get("step") == "url":
+            from urllib.parse import urlparse
+            value = str(message.get("text") or "").strip()
+            parsed = urlparse(value)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc or any(ch.isspace() for ch in value):
+                send_text(chat_id, "Please send a valid http:// or https:// URL.")
+                return
+            slot = int(setup["slot"])
+            if _save_start_button(slot, {"text": setup["button_text"], "url": value, "enabled": True}):
+                _delete_user_input(message)
+                _clear_start_setup(user_id)
+                _edit_start_panel(setup["chat_id"], setup["message_id"], "main")
+            else:
+                send_text(chat_id, "Could not save the button URL. Please try again.")
+            return
 
     with startmessage_lock:
         start_pending = user_id in startmessage_pending
@@ -1272,7 +1429,8 @@ def handle_callback_query(callback):
     message = callback.get("message") or {}
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
-    tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
+    if data != "startcfg:caption_show":
+        tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
     if data in {"about:open", "about:back"}:
         if data == "about:open":
             result = _edit_start_message_to_about(message, user)
@@ -1286,29 +1444,66 @@ def handle_callback_query(callback):
 
     if data.startswith("startcfg:"):
         action = data.split(":", 1)[1]
-        if action == "set_start":
-            with joinmessage_lock:
-                joinmessage_pending.discard(user_id)
-            broadcast_pending.discard(user_id)
-            with startmessage_lock:
-                startmessage_pending.add(user_id)
-            tg("editMessageText", {
-                "chat_id": chat_id, "message_id": message_id,
-                "text": "Send the complete Start post now. You can send text or supported media with a caption and inline buttons. The About button is added automatically as the first row, and your own buttons remain below it.\n\nVariables: <code>{mention}</code>, <code>{bot_mention}</code>.\n\nSend /cancel to stop.",
-                "parse_mode": "HTML",
-            })
-        elif action == "preview_start":
-            _send_saved_start(chat_id, user)
-        elif action == "reset":
+        if action == "main":
+            _clear_start_setup(user_id)
+            _edit_start_panel(chat_id, message_id, "main")
+        elif action in ("caption", "media"):
+            _clear_start_setup(user_id)
+            _edit_start_panel(chat_id, message_id, action)
+        elif action == "caption_edit":
+            start_setup_pending[user_id] = {"kind": "caption", "chat_id": chat_id, "message_id": message_id}
+            tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
+                "text": _start_prompt_text("caption"), "parse_mode": "HTML", "disable_web_page_preview": True})
+        elif action == "caption_show":
+            import html
+            import re
+            current = (_start_caption_record() or {}).get("text")
+            if current is None:
+                current = DEFAULT_START
+            visible = html.unescape(re.sub(r"</?[^>]+>", "", str(current)))
+            if len(visible) > 200:
+                visible = visible[:197] + "..."
+            tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
+                "text": visible or "The caption is empty.", "show_alert": True})
+        elif action == "caption_default":
             if mongo_ready:
-                mongo_db.settings.delete_one({"_id": "start_message"})
-                tg("editMessageText", {
-                    "chat_id": chat_id, "message_id": message_id,
-                    "text": "Built-in Start post restored.",
-                    "reply_markup": _start_settings_keyboard(),
-                })
+                mongo_db.settings.delete_one({"_id": "start_caption"})
+                _edit_start_panel(chat_id, message_id, "caption")
+        elif action == "media_edit":
+            start_setup_pending[user_id] = {"kind": "media", "chat_id": chat_id, "message_id": message_id}
+            tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
+                "text": _start_prompt_text("media"), "parse_mode": "HTML", "disable_web_page_preview": True})
+        elif action == "media_remove":
+            old_media = _start_media_record()
+            if mongo_ready:
+                mongo_db.settings.delete_one({"_id": "start_media"})
+                _remove_gridfs_media(old_media)
+                _clear_start_setup(user_id)
+                _edit_start_panel(chat_id, message_id, "media")
+        elif action.startswith("button:"):
+            slot = int(action.split(":", 1)[1])
+            if not 1 <= slot <= 4:
+                return
+            buttons = list(_start_button_records())
+            while len(buttons) < 4:
+                buttons.append({})
+            current = buttons[slot - 1] if isinstance(buttons[slot - 1], dict) else {}
+            if current.get("enabled") and current.get("url"):
+                buttons[slot - 1] = {}
+                _replace_settings_document("start_buttons", {"buttons": buttons})
+                _clear_start_setup(user_id)
+                _edit_start_panel(chat_id, message_id, "main")
             else:
-                tg("editMessageText", {"chat_id": chat_id, "message_id": message_id, "text": "MongoDB is unavailable."})
+                start_setup_pending[user_id] = {"kind": "button", "step": "text", "slot": slot,
+                                                "chat_id": chat_id, "message_id": message_id}
+                tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
+                    "text": _start_prompt_text("button", slot, "text"), "parse_mode": "HTML",
+                    "disable_web_page_preview": True})
+        elif action == "close":
+            _clear_start_setup(user_id)
+            tg("editMessageText", {"chat_id": chat_id, "message_id": message_id,
+                "text": "<i>Start message settings closed.</i>", "parse_mode": "HTML",
+                "reply_markup": {"inline_keyboard": []}})
         return
 
     if data.startswith("joincfg:"):
@@ -1373,7 +1568,7 @@ def process_update(update):
             start_pending = user_id in startmessage_pending
         with joinmessage_lock:
             join_pending = user_id in joinmessage_pending
-        pending_admin_message = start_pending or join_pending or user_id in broadcast_pending
+        pending_admin_message = start_pending or join_pending or user_id in broadcast_pending or user_id in start_setup_pending
         responds_to_message = (
             chat.get("type") == "private"
             and (command == "/start" or (is_global_admin(user_id) and (
@@ -1464,14 +1659,13 @@ def configure_bot_commands():
     """Publish the public menu and the priority-ordered owner menu."""
     public_commands = [
         {"command": "start", "description": "Start the Adventure ✨"},
-        {"command": "help", "description": "Read the complete bot guide"},
     ]
     admin_commands = public_commands + [
-        {"command": "setstart", "description": "Configure Start and Help posts"},
-        {"command": "default", "description": "Restore the default Start post"},
-        {"command": "joinmessage", "description": "Open Join Message settings"},
-        {"command": "empty", "description": "Remove the saved Join Message"},
-        {"command": "broadcast", "description": "Send a message to all users"},
+        {"command": "setstart", "description": "Configure the Start message"},
+        {"command": "default", "description": "Restore the default Start message"},
+        {"command": "joinmessage", "description": "Configure the Join Message"},
+        {"command": "empty", "description": "Remove the Join Message"},
+        {"command": "broadcast", "description": "Broadcast a message to users"},
         {"command": "stats", "description": "View bot statistics"},
         {"command": "cancel", "description": "Cancel the current setup"},
     ]
