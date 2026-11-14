@@ -1974,7 +1974,7 @@ def handle_callback_query(callback):
         tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
         return
 
-    if data.startswith("startcfg:")
+    if data.startswith("startcfg:"):
         action = data.split(":", 1)[1]
         if action in ("main", "caption", "media", "buttons"):
             _clear_start_setup(user_id)
