@@ -1414,9 +1414,8 @@ def _settings_keyboard(page="main"):
             [{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "settings:main"}],
         ]}
     return {"inline_keyboard": [
-        [{"text": "sᴛᴀʀᴛ ᴍᴇssᴀɢᴇ", "callback_data": "settings:start"}],
+        [{"text": "sᴛᴀʀᴛ", "callback_data": "settings:start"}],
         [{"text": "ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "settings:join"}],
-        [{"text": ("ᴀʙᴏᴜᴛ: ᴏɴ ✅" if _about_enabled() else "ᴀʙᴏᴜᴛ: ᴏғғ ❌"), "callback_data": "settings:about_toggle"}],
     ]}
 
 
@@ -1927,15 +1926,6 @@ def handle_callback_query(callback):
             payload = (sent or {}).get("result") or {}
             if sent and sent.get("ok") and payload.get("message_id"):
                 start_settings_panels[user_id] = int(payload["message_id"])
-        elif action == "about_toggle":
-            enabled = not _about_enabled()
-            if _db_set("about_enabled", {"enabled": enabled}):
-                global about_enabled_cache
-                about_enabled_cache = enabled
-                _show_settings_panel(chat_id, user_id, "main")
-            else:
-                tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
-                    "text": "Could not update About availability.", "show_alert": True})
         elif action == "join_set":
             _clear_settings_prompt(user_id, chat_id=chat_id)
             with startmessage_lock:
