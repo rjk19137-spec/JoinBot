@@ -1397,7 +1397,10 @@ def _broadcast_wait_expired(user_id, chat_id):
 
 
 def _clear_settings_prompt(user_id, chat_id=None):
-    prompt_id = settings_prompts.pop(int(user_id), None)
+    user_id = int(user_id)
+    prompt_id = settings_prompts.pop(user_id, None)
+    with joinmessage_lock:
+        joinmessage_pending.discard(user_id)
     if prompt_id and chat_id:
         tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(prompt_id)}, timeout=8)
 
@@ -1424,13 +1427,9 @@ def _settings_page_text(page="main"):
         return ("<b><u>JOIN MESSAGE</u></b>\n\n"
                 f"<i>Status: <b>{state}</b></i>\n\n"
                 "<i>Manage the message delivered after a join request is approved.</i>")
-    join_state = "Added ✅" if get_join_message() else "Not Set ❌"
-    about_state = "Enabled ✅" if _about_enabled() else "Disabled ❌"
     return ("<b><u>SETTINGS</u></b>\n\n"
             f"<i>✰ Name: {mention}</i>\n\n"
-            "<i>Access/Manage Bot using the following options below.</i>\n\n"
-            f"<i>Join Message: <b>{join_state}</b></i>\n"
-            f"<i>About: <b>{about_state}</b></i>")
+            "<i>Access/Manage Bot using the following options below.</i>")
 
 
 def _show_settings_panel(chat_id, user_id, page="main", direct=False):
