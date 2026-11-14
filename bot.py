@@ -985,23 +985,18 @@ def _start_prompt_text(kind, slot=None, step=None):
 
 
 def _edit_start_setup_prompt(setup, text):
-    """Show prompts as separate messages below the persistent settings panel."""
-    payload = {
+    """Edit the active owner panel in place instead of creating prompt messages."""
+    result = tg("editMessageText", {
         "chat_id": int(setup["chat_id"]),
+        "message_id": int(setup["message_id"]),
         "text": text,
         "parse_mode": "HTML",
+        "reply_markup": {"inline_keyboard": []},
         "disable_web_page_preview": True,
-    }
-    prompt_id = setup.get("prompt_message_id")
-    if prompt_id:
-        result = tg("editMessageText", {**payload, "message_id": int(prompt_id)})
-        error = str((result or {}).get("description") or "").lower()
-        if result and (result.get("ok") or "message is not modified" in error):
-            return result
-    result = tg("sendMessage", payload)
-    sent = (result or {}).get("result") or {}
-    if result and result.get("ok") and sent.get("message_id"):
-        setup["prompt_message_id"] = int(sent["message_id"])
+    }, timeout=10)
+    error = str((result or {}).get("description") or "").lower()
+    if result and "message is not modified" in error:
+        return {"ok": True, "description": "Message is not modified"}
     return result
 
 
