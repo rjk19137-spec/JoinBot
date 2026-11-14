@@ -68,6 +68,8 @@ broadcast_timers = {}
 broadcast_prompts = {}
 owner_commands_panels = {}
 start_settings_panels = {}
+settings_panels = {}
+settings_prompts = {}
 about_enabled_cache = None
 joinmessage_lock = threading.Lock()
 startmessage_lock = threading.Lock()
@@ -1353,6 +1355,7 @@ def _send_owner_commands_panel(chat_id, user_id):
     panel_text = (
         "<i>✦ <b>ᴏᴡɴᴇʀ ᴄᴏᴍᴍᴀɴᴅs</b>\n\n"
         "<b>/start</b> — Start the Adventure ✨\n"
+        "<b>/settings</b> — Open bot settings\n"
         "<b>/setstart</b> — Configure the Start message\n"
         "<b>/default</b> — Restore built-in Start defaults\n"
         "<b>/joinmessage</b> — Configure the approval message\n"
@@ -1393,8 +1396,65 @@ def _broadcast_wait_expired(user_id, chat_id):
         _cancel_broadcast_wait(user_id, chat_id=chat_id, notify=True)
 
 
+def _clear_settings_prompt(user_id, chat_id=None):
+    prompt_id = settings_prompts.pop(int(user_id), None)
+    if prompt_id and chat_id:
+        tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(prompt_id)}, timeout=8)
+
+
+def _settings_keyboard(page="main"):
+    if page == "join":
+        return {"inline_keyboard": [
+            [{"text": "sᴇᴛ ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "settings:join_set"}],
+            [{"text": "ᴘʀᴇᴠɪᴇᴡ", "callback_data": "settings:join_preview"},
+             {"text": "ʀᴇᴍᴏᴠᴇ", "callback_data": "settings:join_remove"}],
+            [{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "settings:main"}],
+        ]}
+    return {"inline_keyboard": [
+        [{"text": "sᴛᴀʀᴛ ᴍᴇssᴀɢᴇ", "callback_data": "settings:start"}],
+        [{"text": "ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "settings:join"}],
+        [{"text": ("ᴀʙᴏᴜᴛ: ᴏɴ ✅" if _about_enabled() else "ᴀʙᴏᴜᴛ: ᴏғғ ❌"), "callback_data": "settings:about_toggle"}],
+    ]}
+
+
+def _settings_page_text(page="main"):
+    mention = _bot_mention()
+    if page == "join":
+        state = "Enabled ✅" if get_join_message() else "Not Set ❌"
+        return ("<b><u>JOIN MESSAGE</u></b>\n\n"
+                f"<i>Status: <b>{state}</b></i>\n\n"
+                "<i>Manage the message delivered after a join request is approved.</i>")
+    join_state = "Added ✅" if get_join_message() else "Not Set ❌"
+    about_state = "Enabled ✅" if _about_enabled() else "Disabled ❌"
+    return ("<b><u>SETTINGS</u></b>\n\n"
+            f"<i>✰ Name: {mention}</i>\n\n"
+            "<i>Access/Manage Bot using the following options below.</i>\n\n"
+            f"<i>Join Message: <b>{join_state}</b></i>\n"
+            f"<i>About: <b>{about_state}</b></i>")
+
+
+def _show_settings_panel(chat_id, user_id, page="main", direct=False):
+    user_id = int(user_id)
+    message_id = settings_panels.get(user_id)
+    if message_id:
+        result = tg("editMessageText", {"chat_id": int(chat_id), "message_id": int(message_id),
+            "text": _settings_page_text(page), "parse_mode": "HTML",
+            "reply_markup": _settings_keyboard(page), "disable_web_page_preview": True}, timeout=10)
+        error = str((result or {}).get("description") or "").lower()
+        if result and (result.get("ok") or "message is not modified" in error):
+            return result
+        settings_panels.pop(user_id, None)
+    result = send_text(chat_id, _settings_page_text(page), parse_mode="HTML",
+        reply_markup=_settings_keyboard(page), disable_web_page_preview=True)
+    sent = (result or {}).get("result") or {}
+    if result and result.get("ok") and sent.get("message_id"):
+        settings_panels[user_id] = int(sent["message_id"])
+    return result
+
+
 def _cancel_owner_work(user_id, chat_id):
     _cancel_broadcast_wait(user_id, chat_id=chat_id)
+    _clear_settings_prompt(user_id, chat_id=chat_id)
     _clear_start_setup(user_id)
     with startmessage_lock:
         startmessage_pending.discard(user_id)
@@ -1446,6 +1506,12 @@ def handle_admin_message(message):
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         broadcast_pending.discard(user_id)
+        return
+    if command == "/settings":
+        _clear_settings_prompt(user_id, chat_id=chat_id)
+        result = _show_settings_panel(chat_id, user_id, "main", direct=True)
+        if result and result.get("ok"):
+            _delete_user_input(message)
         return
     if command == "/setstart":
         _migrate_legacy_start_settings()
@@ -1511,23 +1577,8 @@ def handle_admin_message(message):
         send_text(chat_id, "\n".join(lines), parse_mode="HTML")
         return
     if command == "/joinmessage":
-        _cancel_start_setup(user_id)
-        with joinmessage_lock:
-            joinmessage_pending.discard(user_id)
-        with startmessage_lock:
-            startmessage_pending.discard(user_id)
-        broadcast_pending.discard(user_id)
-        send_text(
-            chat_id,
-            "<b>JOIN MESSAGE SETTINGS</b>\n\n"
-            "Choose whether to set a new post, preview the saved post, or remove it. "
-            "The saved message is delivered to a member after their join request is successfully approved.\n\n"
-            "Variables: <code>{mention}</code> (member mention), <code>{chat}</code> (destination chat), "
-            "<code>{bot_mention}</code> (bot link).\n\n"
-            "Use <code>/cancel</code> to cancel an active setup.",
-            parse_mode="HTML",
-            reply_markup=_join_settings_keyboard(),
-        )
+        _show_settings_panel(chat_id, user_id, "join", direct=True)
+        _delete_user_input(message)
         return
     if command == "/cancel":
         setup = start_setup_pending.get(user_id)
@@ -1710,9 +1761,12 @@ def handle_admin_message(message):
     if save_join_message_from_admin(message):
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
-        send_text(chat_id, "✅ Join message saved in MongoDB.")
+        _clear_settings_prompt(user_id, chat_id=chat_id)
+        if user_id in settings_panels:
+            _show_settings_panel(chat_id, user_id, "join")
+        send_text(chat_id, "<i>✨ Join message saved successfully.</i>", parse_mode="HTML")
     else:
-        send_text(chat_id, "❌ Could not save the join message.")
+        send_text(chat_id, "<i>Could not save the join message.</i>", parse_mode="HTML")
 
 
 def _personalize_join_template(template, user, chat):
@@ -1849,7 +1903,70 @@ def handle_callback_query(callback):
     if not is_global_admin(user_id):
         return
 
-    if data.startswith("startcfg:"):
+    if data.startswith("settings:"):
+        action = data.split(":", 1)[1]
+        if action == "main":
+            _clear_settings_prompt(user_id, chat_id=chat_id)
+            _show_settings_panel(chat_id, user_id, "main")
+        elif action == "join":
+            _clear_settings_prompt(user_id, chat_id=chat_id)
+            _show_settings_panel(chat_id, user_id, "join")
+        elif action == "start":
+            _clear_settings_prompt(user_id, chat_id=chat_id)
+            _migrate_legacy_start_settings()
+            previous_panel = start_settings_panels.get(user_id)
+            if previous_panel:
+                result = _edit_start_panel(chat_id, previous_panel, "main")
+                err = str((result or {}).get("description") or "").lower()
+                if result and (result.get("ok") or "message is not modified" in err):
+                    tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
+                    return
+            sent = send_text(chat_id, _start_panel_text("main"), parse_mode="HTML",
+                reply_markup=_start_settings_keyboard("main"), disable_web_page_preview=True)
+            payload = (sent or {}).get("result") or {}
+            if sent and sent.get("ok") and payload.get("message_id"):
+                start_settings_panels[user_id] = int(payload["message_id"])
+        elif action == "about_toggle":
+            enabled = not _about_enabled()
+            if _db_set("about_enabled", {"enabled": enabled}):
+                global about_enabled_cache
+                about_enabled_cache = enabled
+                _show_settings_panel(chat_id, user_id, "main")
+            else:
+                tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
+                    "text": "Could not update About availability.", "show_alert": True})
+        elif action == "join_set":
+            _clear_settings_prompt(user_id, chat_id=chat_id)
+            with startmessage_lock:
+                startmessage_pending.discard(user_id)
+            with joinmessage_lock:
+                joinmessage_pending.add(user_id)
+            prompt = send_text(chat_id,
+                "<i>Send the text or media post to deliver after a successful approval. Formatting, media and inline buttons are preserved. Variables: <code>{mention}</code>, <code>{chat}</code>, <code>{bot_mention}</code>. Send /cancel to stop.</i>",
+                parse_mode="HTML")
+            prompt_data = (prompt or {}).get("result") or {}
+            if prompt and prompt.get("ok") and prompt_data.get("message_id"):
+                settings_prompts[user_id] = int(prompt_data["message_id"])
+        elif action == "join_preview":
+            saved = get_join_message()
+            if saved:
+                result = _copy_saved_message(saved, chat_id, user)
+                if not result or not result.get("ok"):
+                    send_text(chat_id, "<i>Could not preview the saved Join Message.</i>", parse_mode="HTML")
+            else:
+                send_text(chat_id, "<i>No Join Message is currently saved.</i>", parse_mode="HTML")
+        elif action == "join_remove":
+            with joinmessage_lock:
+                joinmessage_pending.discard(user_id)
+            if clear_join_message():
+                _show_settings_panel(chat_id, user_id, "join")
+                send_text(chat_id, "<i>✨ Saved Join Message removed.</i>", parse_mode="HTML")
+            else:
+                send_text(chat_id, "<i>Could not remove the Join Message. Check the database connection.</i>", parse_mode="HTML")
+        tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
+        return
+
+    if data.startswith("startcfg:")
         action = data.split(":", 1)[1]
         if action in ("main", "caption", "media", "buttons"):
             _clear_start_setup(user_id)
@@ -2088,6 +2205,7 @@ def configure_bot_commands():
         {"command": "start", "description": "Start the Adventure ✨"},
     ]
     admin_commands = public_commands + [
+        {"command": "settings", "description": "Open bot settings"},
         {"command": "setstart", "description": "Configure the Start message"},
         {"command": "default", "description": "Restore the default Start message"},
         {"command": "joinmessage", "description": "Configure the Join Message"},
