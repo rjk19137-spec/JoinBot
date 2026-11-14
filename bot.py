@@ -1406,6 +1406,8 @@ def _clear_settings_prompt(user_id, chat_id=None):
 
 
 def _settings_keyboard(page="main"):
+    if page == "chats":
+        return {"inline_keyboard": [[{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "settings:main"}]]}
     if page == "join":
         return {"inline_keyboard": [
             [{"text": "sᴇᴛ ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "settings:join_set"}],
@@ -1416,11 +1418,15 @@ def _settings_keyboard(page="main"):
     return {"inline_keyboard": [
         [{"text": "sᴛᴀʀᴛ", "callback_data": "settings:start"}],
         [{"text": "ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "settings:join"}],
+        [{"text": "ᴄʜᴀᴛs", "callback_data": "settings:chats"}],
     ]}
 
 
 def _settings_page_text(page="main"):
     mention = _bot_mention()
+    if page == "chats":
+        return ("<b><u>CHATS</u></b>\\n\\n"
+                "<i>Manage the bot's registered chats.</i>")
     if page == "join":
         state = "Enabled ✅" if get_join_message() else "Not Set ❌"
         return ("<b><u>JOIN MESSAGE</u></b>\n\n"
@@ -1911,6 +1917,9 @@ def handle_callback_query(callback):
         elif action == "join":
             _clear_settings_prompt(user_id, chat_id=chat_id)
             _show_settings_panel(chat_id, user_id, "join")
+        elif action == "chats":
+            _clear_settings_prompt(user_id, chat_id=chat_id)
+            _show_settings_panel(chat_id, user_id, "chats")
         elif action == "start":
             _clear_settings_prompt(user_id, chat_id=chat_id)
             _migrate_legacy_start_settings()
