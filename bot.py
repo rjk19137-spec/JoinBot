@@ -1757,7 +1757,9 @@ def handle_admin_message(message):
     if not _message_metadata_precheck(message):
         send_text(chat_id, "❌ Media save failed. Ensure the file is 10 MiB or smaller, then try again.")
         return
-    if save_join_message_from_admin(message):
+    saved = save_join_message_from_admin(message)
+    _delete_user_input(message)
+    if saved:
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         _clear_settings_prompt(user_id, chat_id=chat_id)
@@ -1765,7 +1767,7 @@ def handle_admin_message(message):
             _show_settings_panel(chat_id, user_id, "join")
         send_text(chat_id, "<i>✨ Join message saved successfully.</i>", parse_mode="HTML")
     else:
-        send_text(chat_id, "<i>Could not save the join message.</i>", parse_mode="HTML")
+        send_text(chat_id, "<i>Could not save the join message. Please try again.</i>", parse_mode="HTML")
 
 
 def _personalize_join_template(template, user, chat):
