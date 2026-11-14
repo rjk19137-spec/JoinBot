@@ -1372,8 +1372,7 @@ def _send_owner_commands_panel(chat_id, user_id):
         owner_commands_panels[int(user_id)] = int(sent["message_id"])
         if previous_message_id and int(previous_message_id) != int(sent["message_id"]):
             tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(previous_message_id)}, timeout=8)
-    else:
-        owner_commands_panels.pop(int(user_id), None)
+    # Keep the previous panel reference if sending the fresh panel fails.
     return result
 
 
@@ -1461,6 +1460,18 @@ def _show_settings_panel(chat_id, user_id, page="main", direct=False):
     return result
 
 
+def _cleanup_previous_owner_panels(user_id, chat_id, fresh_commands_id):
+    """Remove only bot-owned panels after the fresh /commands panel is visible."""
+    user_id = int(user_id)
+    for panel_map in (settings_panels, start_settings_panels):
+        old_message_id = panel_map.pop(user_id, None)
+        if old_message_id and int(old_message_id) != int(fresh_commands_id):
+            tg("deleteMessage", {
+                "chat_id": int(chat_id),
+                "message_id": int(old_message_id),
+            }, timeout=8)
+
+
 def _cancel_owner_work(user_id, chat_id):
     _cancel_broadcast_wait(user_id, chat_id=chat_id)
     _clear_settings_prompt(user_id, chat_id=chat_id)
@@ -1505,16 +1516,20 @@ def handle_admin_message(message):
     if command.startswith("/") and command != "/commands":
         _cancel_owner_work(user_id, chat_id)
     if command == "/commands":
+        # Always publish the fresh panel first. Do not clean anything if Telegram
+        # could not deliver it, so the owner never loses the only working panel.
         panel_result = _send_owner_commands_panel(chat_id, user_id)
-        _cancel_owner_work(user_id, chat_id)
         if panel_result and panel_result.get("ok"):
+            fresh_id = int(((panel_result.get("result") or {}).get("message_id") or 0))
+            _cancel_owner_work(user_id, chat_id)
+            if fresh_id:
+                _cleanup_previous_owner_panels(user_id, chat_id, fresh_id)
+            with startmessage_lock:
+                startmessage_pending.discard(user_id)
+            with joinmessage_lock:
+                joinmessage_pending.discard(user_id)
+            broadcast_pending.discard(user_id)
             _delete_user_input(message)
-        _cancel_start_setup(user_id)
-        with startmessage_lock:
-            startmessage_pending.discard(user_id)
-        with joinmessage_lock:
-            joinmessage_pending.discard(user_id)
-        broadcast_pending.discard(user_id)
         return
     if command == "/settings":
         _clear_settings_prompt(user_id, chat_id=chat_id)
