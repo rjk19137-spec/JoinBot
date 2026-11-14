@@ -1407,7 +1407,10 @@ def _clear_settings_prompt(user_id, chat_id=None):
 
 def _settings_keyboard(page="main"):
     if page == "chats":
-        return {"inline_keyboard": [[{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "settings:main"}]]}
+        return {"inline_keyboard": [
+            [{"text": "ᴄʜᴀᴛ sᴛᴀᴛs", "callback_data": "settings:chats_stats"}],
+            [{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "settings:main"}],
+        ]}
     if page == "join":
         return {"inline_keyboard": [
             [{"text": "sᴇᴛ ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "settings:join_set"}],
@@ -1425,8 +1428,10 @@ def _settings_keyboard(page="main"):
 def _settings_page_text(page="main"):
     mention = _bot_mention()
     if page == "chats":
+        total = mongo_db.users.count_documents({}) if mongo_ready else 0
         return ("<b><u>CHATS</u></b>\\n\\n"
-                "<i>Manage the bot's registered chats.</i>")
+                f"<i>Registered chats: <b>{total:,}</b></i>\\n\\n"
+                "<i>View the chats currently registered with the bot.</i>")
     if page == "join":
         state = "Enabled ✅" if get_join_message() else "Not Set ❌"
         return ("<b><u>JOIN MESSAGE</u></b>\n\n"
@@ -1918,6 +1923,9 @@ def handle_callback_query(callback):
             _clear_settings_prompt(user_id, chat_id=chat_id)
             _show_settings_panel(chat_id, user_id, "join")
         elif action == "chats":
+            _clear_settings_prompt(user_id, chat_id=chat_id)
+            _show_settings_panel(chat_id, user_id, "chats")
+        elif action == "chats_stats":
             _clear_settings_prompt(user_id, chat_id=chat_id)
             _show_settings_panel(chat_id, user_id, "chats")
         elif action == "start":
