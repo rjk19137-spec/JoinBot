@@ -1495,8 +1495,8 @@ def handle_admin_message(message):
     if command.startswith("/") and command != "/commands":
         _cancel_owner_work(user_id, chat_id)
     if command == "/commands":
-        _cancel_owner_work(user_id, chat_id)
         panel_result = _send_owner_commands_panel(chat_id, user_id)
+        _cancel_owner_work(user_id, chat_id)
         if panel_result and panel_result.get("ok"):
             _delete_user_input(message)
         _cancel_start_setup(user_id)
