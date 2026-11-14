@@ -1061,9 +1061,9 @@ def _remove_gridfs_media(doc):
 def _join_settings_keyboard():
     return {
         "inline_keyboard": [
-            [{"text": "Set Join Message", "callback_data": "joincfg:set"}],
-            [{"text": "Preview Join Message", "callback_data": "joincfg:preview"}],
-            [{"text": "Remove Join Message", "callback_data": "joincfg:remove"}],
+            [{"text": "sᴇᴛ ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "joincfg:set"}],
+            [{"text": "ᴘʀᴇᴠɪᴇᴡ ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "joincfg:preview"}],
+            [{"text": "ʀᴇᴍᴏᴠᴇ ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "joincfg:remove"}],
         ]
     }
 
@@ -1087,7 +1087,7 @@ def _with_about_button(reply_markup, callback_data="about:open"):
 
 def _about_page_keyboard(callback_data="about:back"):
     """Show only the stateless Back button while an About page is open."""
-    return {"inline_keyboard": [[{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": callback_data}]]}
+    return {"inline_keyboard": [[{"text": "ʙᴀᴄᴋ", "callback_data": callback_data}]]}
 
 
 def _about_enabled():
