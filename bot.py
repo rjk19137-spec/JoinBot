@@ -1657,7 +1657,9 @@ def handle_admin_message(message):
             threading.Thread(target=_run_broadcast_in_background,
                 args=(chat_id, message["message_id"], chat_id, message, pin_mode),
                 daemon=True, name=f"joinbot-broadcast-{user_id}").start()
+            _delete_user_input(message)
         else:
+            _delete_user_input(message)
             send_text(chat_id, "<i>Please send a message to broadcast, or use /cancel.</i>", parse_mode="HTML")
         return
 
@@ -1756,19 +1758,24 @@ def handle_admin_message(message):
     if start_pending:
         if not mongo_ready:
             send_text(chat_id, "The database is temporarily unavailable. Please try again later.")
+            _delete_user_input(message)
             return
         if not any(message.get(k) is not None for k in ("text", "photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker")):
             send_text(chat_id, "Please send a text or supported media message. Inline buttons and Telegram formatting will be saved.")
+            _delete_user_input(message)
             return
         metadata = _message_metadata(message)
         if message.get("caption") is not None and not metadata:
             send_text(chat_id, "❌ Media save failed. Ensure the file is 10 MiB or smaller, then try again.")
+            _delete_user_input(message)
             return
         if metadata and _replace_settings_document("start_message", metadata):
             with startmessage_lock:
                 startmessage_pending.discard(user_id)
+            _delete_user_input(message)
             send_text(chat_id, "✅ Custom /start message saved.")
         else:
+            _delete_user_input(message)
             send_text(chat_id, "❌ Could not save the /start message.")
         return
     with joinmessage_lock:
