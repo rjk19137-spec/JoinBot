@@ -70,6 +70,8 @@ owner_commands_panels = {}
 settings_panels = {}
 # Start and Settings share one persistent owner panel message.
 start_settings_panels = settings_panels
+start_back_to_settings = set()
+join_back_to_settings = set()
 settings_prompts = {}
 about_enabled_cache = None
 joinmessage_lock = threading.Lock()
@@ -1117,7 +1119,7 @@ def _start_button_keyboard():
     return {"inline_keyboard": rows}
 
 
-def _start_settings_keyboard(page="main"):
+def _start_settings_keyboard(page="main", back_to_settings=False):
     caption, media, buttons = _start_caption_record(), _start_media_record(), _start_button_records()
     if page == "caption":
         return {"inline_keyboard": [
@@ -1145,12 +1147,15 @@ def _start_settings_keyboard(page="main"):
         rows.append([{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "startcfg:main"}])
         return {"inline_keyboard": rows}
     about_label = "ᴀʙᴏᴜᴛ"
-    return {"inline_keyboard": [
+    rows = [
         [{"text": "ᴄᴀᴘᴛɪᴏɴ", "callback_data": "startcfg:caption"},
          {"text": "ᴍᴇᴅɪᴀ", "callback_data": "startcfg:media"}],
         [{"text": "ʙᴜᴛᴛᴏɴs", "callback_data": "startcfg:buttons"},
          {"text": about_label, "callback_data": "startcfg:about_toggle"}],
-    ]}
+    ]
+    if back_to_settings:
+        rows.append([{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "settings:main"}])
+    return {"inline_keyboard": rows}
 
 
 def _start_panel_text(page="main", notice=None):
@@ -1186,7 +1191,7 @@ def _edit_start_panel(chat_id, message_id, page="main", notice=None):
     return tg("editMessageText", {
         "chat_id": int(chat_id), "message_id": int(message_id),
         "text": _start_panel_text(page, notice), "parse_mode": "HTML",
-        "reply_markup": _start_settings_keyboard(page), "disable_web_page_preview": True,
+        "reply_markup": _start_settings_keyboard(page, back_to_settings=(page == "main" and user_id in start_back_to_settings)), "disable_web_page_preview": True,
     })
 
 
@@ -1532,6 +1537,7 @@ def handle_admin_message(message):
             _delete_user_input(message)
         return
     if command == "/setstart":
+        start_back_to_settings.discard(user_id)
         _migrate_legacy_start_settings()
         sent_panel = send_text(chat_id, _start_panel_text("main"), parse_mode="HTML",
                                 reply_markup=_start_settings_keyboard("main"), disable_web_page_preview=True)
@@ -1595,6 +1601,7 @@ def handle_admin_message(message):
         send_text(chat_id, "\n".join(lines), parse_mode="HTML")
         return
     if command == "/joinmessage":
+        join_back_to_settings.discard(user_id)
         result = _show_settings_panel(chat_id, user_id, "join", direct=True)
         if result and result.get("ok"):
             _clear_settings_prompt(user_id, chat_id=chat_id)
@@ -1942,9 +1949,12 @@ def handle_callback_query(callback):
             _clear_settings_prompt(user_id, chat_id=chat_id)
             _show_settings_panel(chat_id, user_id, "main")
         elif action == "join":
+            join_back_to_settings.add(user_id)
             _clear_settings_prompt(user_id, chat_id=chat_id)
             _show_settings_panel(chat_id, user_id, "join")
         elif action == "start":
+            start_back_to_settings.add(user_id)
+            join_back_to_settings.discard(user_id)
             _clear_settings_prompt(user_id, chat_id=chat_id)
             _migrate_legacy_start_settings()
             previous_panel = start_settings_panels.get(user_id) or settings_panels.get(user_id)
