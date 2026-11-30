@@ -1498,7 +1498,7 @@ def handle_admin_message(message):
         return
     if not is_global_admin(user_id):
         return
-    # Owner command handling is intentionally branch-local: publish the new UI\n    # before removing any prior prompt/panel so a failed send never leaves the\n    # owner without a usable interface.\n    if command == "/commands":
+    # Owner command handling is branch-local: publish the new UI before cleanup.\n    if command == "/commands":
         # Always publish the fresh panel first. Do not clean anything if Telegram
         # could not deliver it, so the owner never loses the only working panel.
         panel_result = _send_owner_commands_panel(chat_id, user_id)
