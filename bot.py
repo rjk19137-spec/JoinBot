@@ -41,7 +41,7 @@ DEFAULT_START = "✦ <b>𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐉𝐎𝐈𝐍 �
 # OWNER_IDS accepts any number of comma-separated Telegram user IDs.
 # ADMIN_IDS and legacy numbered variants are intentionally not read.
 OWNER_IDS = set()
-for part in os.environ.get("OWNER_IDS", "").split(","):
+for part in __import__("re").split(r"[,;\\s]+", os.environ.get("OWNER_IDS", "").strip()):
     value = part.strip()
     if not value:
         continue
