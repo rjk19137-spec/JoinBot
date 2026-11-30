@@ -1415,10 +1415,10 @@ def _settings_keyboard(page="main", back_to_settings=True):
             rows[1].append({"text": "ʀᴇᴍᴏᴠᴇ", "callback_data": "settings:join_remove"})
         if back_to_settings:
             rows.append([{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "settings:main"}])
-        return {"inline_keyboard": rows}
-    return {"inline_keyboard": [\n        [{"text": "sᴛᴀʀᴛ", "callback_data": "settings:start"}],\n        [{"text": "ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "settings:join"}],\n    ]}
-
-
+    return {"inline_keyboard": [
+        [{"text": "sᴛᴀʀᴛ", "callback_data": "settings:start"}],
+        [{"text": "ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "settings:join"}],
+    ]}
 def _settings_page_text(page="main"):
     mention = _bot_mention()
     if page == "join":
