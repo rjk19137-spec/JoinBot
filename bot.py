@@ -1191,7 +1191,7 @@ def _edit_start_panel(chat_id, message_id, page="main", notice=None):
     return tg("editMessageText", {
         "chat_id": int(chat_id), "message_id": int(message_id),
         "text": _start_panel_text(page, notice), "parse_mode": "HTML",
-        "reply_markup": _start_settings_keyboard(page, back_to_settings=(page == "main" and user_id in start_back_to_settings)), "disable_web_page_preview": True,
+        "reply_markup": _start_settings_keyboard(page, back_to_settings=(page == "main" and bool(start_back_to_settings))), "disable_web_page_preview": True,
     })
 
 
@@ -1405,14 +1405,16 @@ def _clear_settings_prompt(user_id, chat_id=None):
         tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(prompt_id)}, timeout=8)
 
 
-def _settings_keyboard(page="main"):
+def _settings_keyboard(page="main", back_to_settings=True):
     if page == "join":
-        return {"inline_keyboard": [
+        rows = [
             [{"text": "sᴇᴛ ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "settings:join_set"}],
             [{"text": "ᴘʀᴇᴠɪᴇᴡ", "callback_data": "settings:join_preview"},
              {"text": "ʀᴇᴍᴏᴠᴇ", "callback_data": "settings:join_remove"}],
-            [{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "settings:main"}],
-        ]}
+        ]
+        if back_to_settings:
+            rows.append([{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "settings:main"}])
+        return {"inline_keyboard": rows}
     return {"inline_keyboard": [\n        [{"text": "sᴛᴀʀᴛ", "callback_data": "settings:start"}],\n        [{"text": "ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "settings:join"}],\n    ]}
 
 
@@ -1436,14 +1438,14 @@ def _show_settings_panel(chat_id, user_id, page="main", direct=False):
     if message_id:
         result = tg("editMessageText", {"chat_id": int(chat_id), "message_id": int(message_id),
             "text": _settings_page_text(page), "parse_mode": "HTML",
-            "reply_markup": _settings_keyboard(page), "disable_web_page_preview": True}, timeout=10)
+            "reply_markup": _settings_keyboard(page, back_to_settings=(page != "join" or not direct or bool(join_back_to_settings))), "disable_web_page_preview": True}, timeout=10)
         error = str((result or {}).get("description") or "").lower()
         if result and (result.get("ok") or "message is not modified" in error):
             return result
         settings_panels.pop(user_id, None)
         start_settings_panels.pop(user_id, None)
     result = send_text(chat_id, _settings_page_text(page), parse_mode="HTML",
-        reply_markup=_settings_keyboard(page), disable_web_page_preview=True)
+        reply_markup=_settings_keyboard(page, back_to_settings=(page != "join" or not direct or bool(join_back_to_settings))), disable_web_page_preview=True)
     sent = (result or {}).get("result") or {}
     if result and result.get("ok") and sent.get("message_id"):
         fresh_id = int(sent["message_id"])
