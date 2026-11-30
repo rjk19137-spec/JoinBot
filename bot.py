@@ -1425,8 +1425,9 @@ def _settings_page_text(page="main"):
 
 def _show_settings_panel(chat_id, user_id, page="main", direct=False):
     user_id = int(user_id)
-    # Settings and Start configuration always navigate within the same panel.
-    message_id = settings_panels.get(user_id) or start_settings_panels.get(user_id)
+    # Button navigation edits the existing panel; command invocation (direct)
+    # sends a fresh panel before retiring the old one.
+    message_id = None if direct else (settings_panels.get(user_id) or start_settings_panels.get(user_id))
     if message_id:
         result = tg("editMessageText", {"chat_id": int(chat_id), "message_id": int(message_id),
             "text": _settings_page_text(page), "parse_mode": "HTML",
@@ -1440,8 +1441,12 @@ def _show_settings_panel(chat_id, user_id, page="main", direct=False):
         reply_markup=_settings_keyboard(page), disable_web_page_preview=True)
     sent = (result or {}).get("result") or {}
     if result and result.get("ok") and sent.get("message_id"):
-        settings_panels[user_id] = int(sent["message_id"])
-        start_settings_panels[user_id] = int(sent["message_id"])
+        fresh_id = int(sent["message_id"])
+        previous_id = settings_panels.get(user_id) or start_settings_panels.get(user_id)
+        settings_panels[user_id] = fresh_id
+        start_settings_panels[user_id] = fresh_id
+        if direct and previous_id and previous_id != fresh_id:
+            tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(previous_id)}, timeout=8)
     return result
 
 
@@ -1528,26 +1533,25 @@ def handle_admin_message(message):
         return
     if command == "/setstart":
         _migrate_legacy_start_settings()
-        _cancel_start_setup(user_id)
-        with startmessage_lock:
-            startmessage_pending.discard(user_id)
-        with joinmessage_lock:
-            joinmessage_pending.discard(user_id)
-        broadcast_pending.discard(user_id)
-        previous_panel = start_settings_panels.get(int(user_id))
-        if previous_panel:
-            edited = _edit_start_panel(chat_id, previous_panel, "main")
-            edit_error = str((edited or {}).get("description") or "").lower()
-            if edited and (edited.get("ok") or "message is not modified" in edit_error):
-                _delete_user_input(message)
-                return
         sent_panel = send_text(chat_id, _start_panel_text("main"), parse_mode="HTML",
                                 reply_markup=_start_settings_keyboard("main"), disable_web_page_preview=True)
         sent_message = (sent_panel or {}).get("result") or {}
         if sent_panel and sent_panel.get("ok") and sent_message.get("message_id"):
-            start_settings_panels[int(user_id)] = int(sent_message["message_id"])
-            settings_panels[int(user_id)] = int(sent_message["message_id"])
-        _delete_user_input(message)
+            fresh_id = int(sent_message["message_id"])
+            previous_id = start_settings_panels.get(int(user_id)) or settings_panels.get(int(user_id))
+            start_settings_panels[int(user_id)] = fresh_id
+            settings_panels[int(user_id)] = fresh_id
+            # Fresh panel is visible; now clear previous prompts, setup state and panel.
+            _clear_settings_prompt(user_id, chat_id=chat_id)
+            _cancel_start_setup(user_id)
+            _cancel_broadcast_wait(user_id, chat_id=chat_id)
+            with startmessage_lock:
+                startmessage_pending.discard(user_id)
+            with joinmessage_lock:
+                joinmessage_pending.discard(user_id)
+            if previous_id and previous_id != fresh_id:
+                tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(previous_id)}, timeout=8)
+            _delete_user_input(message)
         return
     if command == "/default":
         _cancel_start_setup(user_id)
