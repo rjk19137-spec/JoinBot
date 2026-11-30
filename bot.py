@@ -1409,9 +1409,10 @@ def _settings_keyboard(page="main", back_to_settings=True):
     if page == "join":
         rows = [
             [{"text": "sᴇᴛ ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "settings:join_set"}],
-            [{"text": "ᴘʀᴇᴠɪᴇᴡ", "callback_data": "settings:join_preview"},
-             {"text": "ʀᴇᴍᴏᴠᴇ", "callback_data": "settings:join_remove"}],
+            [{"text": "ᴘʀᴇᴠɪᴇᴡ", "callback_data": "settings:join_preview"}],
         ]
+        if get_join_message():
+            rows[1].append({"text": "ʀᴇᴍᴏᴠᴇ", "callback_data": "settings:join_remove"})
         if back_to_settings:
             rows.append([{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "settings:main"}])
         return {"inline_keyboard": rows}
