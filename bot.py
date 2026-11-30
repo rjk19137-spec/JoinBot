@@ -1498,9 +1498,7 @@ def handle_admin_message(message):
         return
     if not is_global_admin(user_id):
         return
-    if command.startswith("/") and command != "/commands":
-        _cancel_owner_work(user_id, chat_id)
-    if command == "/commands":
+    # Owner command handling is intentionally branch-local: publish the new UI\n    # before removing any prior prompt/panel so a failed send never leaves the\n    # owner without a usable interface.\n    if command == "/commands":
         # Always publish the fresh panel first. Do not clean anything if Telegram
         # could not deliver it, so the owner never loses the only working panel.
         panel_result = _send_owner_commands_panel(chat_id, user_id)
@@ -1517,9 +1515,15 @@ def handle_admin_message(message):
             _delete_user_input(message)
         return
     if command == "/settings":
-        _clear_settings_prompt(user_id, chat_id=chat_id)
         result = _show_settings_panel(chat_id, user_id, "main", direct=True)
         if result and result.get("ok"):
+            _clear_settings_prompt(user_id, chat_id=chat_id)
+            _cancel_start_setup(user_id)
+            with startmessage_lock:
+                startmessage_pending.discard(user_id)
+            with joinmessage_lock:
+                joinmessage_pending.discard(user_id)
+            _cancel_broadcast_wait(user_id, chat_id=chat_id)
             _delete_user_input(message)
         return
     if command == "/setstart":
@@ -1587,8 +1591,14 @@ def handle_admin_message(message):
         send_text(chat_id, "\n".join(lines), parse_mode="HTML")
         return
     if command == "/joinmessage":
-        _show_settings_panel(chat_id, user_id, "join", direct=True)
-        _delete_user_input(message)
+        result = _show_settings_panel(chat_id, user_id, "join", direct=True)
+        if result and result.get("ok"):
+            _clear_settings_prompt(user_id, chat_id=chat_id)
+            _cancel_start_setup(user_id)
+            with startmessage_lock:
+                startmessage_pending.discard(user_id)
+            _cancel_broadcast_wait(user_id, chat_id=chat_id)
+            _delete_user_input(message)
         return
     if command == "/cancel":
         setup = start_setup_pending.get(user_id)
