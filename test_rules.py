@@ -138,17 +138,26 @@ class Screens(unittest.TestCase):
         self.assertNotIn(11, bot.joinmessage_pending)
 
     def test_heading_width_and_format(self):
-        for text in [
+        internal_panels = [
             bot._settings_page_text(),
             bot._settings_page_text("join"),
-            bot._default_about_text(),
-            bot.DEFAULT_START,
             *(
                 bot._start_panel_text(p)
                 for p in ("main", "media", "caption", "buttons")
             ),
-        ]:
+        ]
+        for text in internal_panels:
             self.assertRegex(text, r"^<b><u>[A-Z ]+</u></b>\n\n<i>")
+
+        # Public Start and About retain their original branded headings.
+        self.assertTrue(
+            bot._default_about_text().startswith("<b>✨ ᴀʙᴏᴜᴛ ᴍᴇ</b>\n\n<i>")
+        )
+        self.assertTrue(
+            bot.DEFAULT_START.startswith("✦ <b>𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐉𝐎𝐈𝐍 𝐁𝐎𝐓</b> ✦\n\n<i>")
+        )
+
+        for text in [*internal_panels, bot._default_about_text(), bot.DEFAULT_START]:
             self.assertGreaterEqual(
                 len(re.sub("<[^>]*>", "", text.split("\n\n", 1)[1])), 48
             )
