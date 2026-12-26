@@ -11,18 +11,20 @@ Telegram join-request automation bot.
 ## Commands
 
 **Available to everyone**
-- `/start`: Start The Adventure ✨ — shows the configured welcome media, caption, and inline buttons. This is the only command exposed in the public command menu.
+- `/start`: Hᴇʟʟᴏ Wᴏʀʟᴅ ✨ — shows the configured welcome media, caption, and inline buttons. This is the only command exposed in the public command menu.
 
-**Owner commands (priority order)**
-1. `/start`: Start The Adventure ✨.
+**Owner commands**
+1. `/start`: Hᴇʟʟᴏ Wᴏʀʟᴅ ✨.
 2. `/setstart`: opens the editable Start settings panel.
 3. `/default`: restores all built-in Start values and removes manually saved Start caption, media, and button settings.
 4. `/joinmessage`: opens Join Message settings to set, preview, or remove the post sent after successful join-request approval.
 5. `/empty`: removes the saved Join Message only; it does not clear the Start post.
 6. `/broadcast`: copies the next message to all registered users, preserving Telegram formatting, media, GIFs, and inline buttons. Broadcast content is not stored.
 7. `/stats`: shows live counters, registered users, and service uptime.
-8. `/cancel`: cancels an active message setup.
+8. `/cancel`: cancels setup or stops the active broadcast.
 9. `/commands`: opens or refreshes the owner command panel.
+10. `/settings`: opens the welcome and join message settings.
+11. `/pbroadcast`: broadcasts and pins the copied message in each chat.
 
 
 ## Message variables
@@ -51,7 +53,11 @@ For `/joinmessage`:
 - `{chat}`: destination group/channel name.
 - `{bot_mention}`: bot's display name linked to its Telegram bot URL.
 
-Text variables are rendered as HTML so standard Telegram bold, italic, links and formatting can be used. Rich media messages without variables are copied from the saved source message to preserve Telegram formatting and inline buttons. The original admin source message must remain available in that private chat for Telegram to copy it later.
+Saved messages retain Telegram file IDs, captions, formatting entities and inline buttons. Legacy GridFS records can still be sent and their returned file IDs are cached.
+
+## Broadcast recovery
+
+Keep the source message available until delivery finishes. The `broadcasts` collection stores one job per owner with its source ID, inline keyboard, recipient IDs, position, copy or pin step, counters and retry deadline. A confirmed FloodWait resumes the same step. A restart with an uncertain send leaves the job in `review`. Check the destination before sending again. Use `/cancel` to close or stop a job. Cancelled jobs do not restart.
 
 ## Default /start image
 
@@ -65,16 +71,12 @@ To change it:
 
 The root-level `default_start.jpg` is not used by the current /start handler. The active image path is `assets/default_start.jpg`. You can also use `/setstart` to save a custom Telegram text or media welcome message without editing the repository.
 
-## Telegram action status
-
-For private replies, the bot sends the matching native Telegram action immediately and refreshes it every four seconds while processing is in progress. Telegram clears the action when the reply is delivered. Slow Telegram API calls and update-processing delays are logged for diagnosis. Incoming updates are processed sequentially in Telegram order. The polling offset advances only after each update handler finishes, reducing duplicate/race conditions and avoiding acknowledgement of updates that have not yet been handled.
-
 ## Background activity while idle
 
 When no one is using the bot, the Render service does not run broadcasts, scan chats, or repeatedly send messages. Its background work is limited to:
 
 - Keep one Telegram long-polling request open using `getUpdates` with a 25-second timeout, waiting for new messages, callbacks, and join requests. There is no MongoDB polling lease because this deployment uses one Render service.
-- Check the MongoDB connection approximately every 30 seconds. If MongoDB becomes unreachable, mark the database unavailable and retry the connection; after reconnecting, restore the database handles and re-initialize the users registry.
+- Retry an unavailable database during startup. PyMongo monitors connections after startup.
 - Keep the Flask health endpoint available for Render checks.
 - Wait for new Telegram updates; no periodic chat-wide/member-wide processing is performed.
 
@@ -89,6 +91,6 @@ The `/health` endpoint reports database connectivity, whether the Telegram polli
 - Automatically approves join requests where the bot has the required administrator permissions.
 - Stores message configuration and persistent activity counters in MongoDB.
 - Stores registered users' Telegram IDs in one `users` document as a comma-separated string in the `id` field.
-- Broadcast messages are copied directly from the admin's chat and are never saved by the bot.
+- Broadcasts use Telegram copies. The database stores delivery metadata without message bodies or media bytes.
 - `/stats` counts requests, successful approvals, failed approvals, start-message uses, and current process uptime.
 - Deploy exactly one Render service with this bot token. Since there is only one service, the bot does not need a database-backed polling lease. Do not run a second copy with the same bot token, because Telegram permits only one active `getUpdates` polling session per bot token.

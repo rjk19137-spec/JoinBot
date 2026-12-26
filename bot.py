@@ -3,17 +3,16 @@ from about import build_about_text
 import time
 import threading
 import logging
-from contextlib import contextmanager
+from delivery import Broadcasts, request_once, retry
 import mimetypes
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime, timezone
 
 import requests
 from requests.adapters import HTTPAdapter
 from bson import ObjectId
 from gridfs import GridFSBucket
 from pymongo import MongoClient
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("joinbot")
@@ -37,16 +36,19 @@ for _handler in logging.getLogger().handlers:
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
-DEFAULT_START = "✦ <b>𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐉𝐎𝐈𝐍 𝐁𝐎𝐓</b> ✦\n\n<i>Hello</i> <i>{mention}</i>,\n\n⚡ <b>Approve join requests effortlessly with {bot_mention}.</b>\n\n<b>What can I do?</b>\nI automatically approve join requests.\nJust make me an admin of your channel and grant me the required permissions."
+DEFAULT_START = ("<b><u>WELCOME TO JOINBOT</u></b>\n\n"
+                 "<i>Hello {mention},\n\n{bot_mention} automatically approves join requests. "
+                 "Add me as an administrator in your channel or group and grant permission to invite users.</i>")
 # OWNER_IDS accepts any number of comma-separated Telegram user IDs.
 # ADMIN_IDS and legacy numbered variants are intentionally not read.
 OWNER_IDS = set()
-for part in __import__("re").split(r"[,;\\s]+", os.environ.get("OWNER_IDS", "").strip()):
+for part in __import__("re").split(r"[,;\s]+", os.environ.get("OWNER_IDS", "").strip()):
     value = part.strip()
     if not value:
         continue
     try:
-        OWNER_IDS.add(int(value))
+        if int(value) > 0:
+            OWNER_IDS.add(int(value))
     except ValueError:
         log.warning("Ignoring invalid Telegram owner ID in OWNER_IDS: %r", value)
 
@@ -59,23 +61,20 @@ offset = 0
 poller_started = False
 poller_lock = threading.Lock()
 joinmessage_pending = set()
-startmessage_pending = set()
 start_setup_pending = {}
 legacy_start_migration_checked = False
 broadcast_pending = set()
 broadcast_modes = {}
 broadcast_timers = {}
 broadcast_prompts = {}
-owner_commands_panels = {}
 settings_panels = {}
-# Start and Settings share one persistent owner panel message.
-start_settings_panels = settings_panels
-start_back_to_settings = set()
-join_back_to_settings = set()
+nested_panels = set()
+page_messages = {}
+ui_lock = threading.RLock()
+broadcasts = None
 settings_prompts = {}
 about_enabled_cache = None
 joinmessage_lock = threading.Lock()
-startmessage_lock = threading.Lock()
 started_at = time.time()
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
 _bot_mention_cache = {"value": None, "expires_at": 0.0}
@@ -109,83 +108,14 @@ except Exception:
     log.exception("MongoDB connection failed")
 
 
-def tg(method, payload=None, timeout=35):
+def _once(method, payload, timeout, files=None):
     if not BOT_TOKEN:
         return {"ok": False, "description": "BOT_TOKEN is not configured"}
-    started = time.monotonic()
-    try:
-        response = telegram_http.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
-            json=payload or {},
-            timeout=timeout,
-        )
-        result = response.json()
-        elapsed = time.monotonic() - started
-        if method != "getUpdates" and elapsed >= 2.5:
-            log.warning("Slow Telegram API call: method=%s elapsed=%.2fs ok=%s", method, elapsed, result.get("ok"))
-        if not result.get("ok"):
-            description = str(result.get("description") or "Unknown Telegram API error")
-            description = description.replace(BOT_TOKEN, "[REDACTED]")
-            log.warning(
-                "Telegram API rejected method=%s elapsed=%.2fs error_code=%s description=%s",
-                method, elapsed, result.get("error_code"), description,
-            )
-        return result
-    except Exception as exc:
-        log.error("Telegram API transport error for %s after %.2fs: %s", method, time.monotonic() - started, str(exc).replace(BOT_TOKEN, "[REDACTED]"))
-        return {"ok": False, "description": "Telegram API request failed"}
+    return request_once(telegram_http, BOT_TOKEN, method, payload, timeout, files)
 
 
-def send_chat_action(chat_id, action="typing"):
-    """Show Telegram's native temporary action in a private chat."""
-    if chat_id:
-        return tg("sendChatAction", {"chat_id": int(chat_id), "action": action}, timeout=8)
-    return {"ok": False, "description": "Missing chat ID"}
-
-
-@contextmanager
-def chat_action_status(chat_id, action="typing"):
-    """Keep the native Telegram action alive until message processing finishes."""
-    if not chat_id:
-        yield
-        return
-    stop_event = threading.Event()
-    # Send immediately, before any database or message work begins.
-    send_chat_action(chat_id, action)
-
-    def refresh_action():
-        while not stop_event.wait(4.0):
-            if stop_event.is_set():
-                break
-            send_chat_action(chat_id, action)
-
-    refresher = threading.Thread(
-        target=refresh_action,
-        daemon=True,
-        name=f"chat-action-{chat_id}",
-    )
-    refresher.start()
-    try:
-        yield
-    finally:
-        stop_event.set()
-        refresher.join(timeout=1.0)
-
-
-def _action_for_message(message):
-    if message.get("photo"):
-        return "upload_photo"
-    if message.get("video") or message.get("animation"):
-        return "upload_video"
-    if message.get("document"):
-        return "upload_document"
-    if message.get("audio") or message.get("voice"):
-        return "upload_voice"
-    if message.get("video_note"):
-        return "upload_video_note"
-    if message.get("sticker"):
-        return "choose_sticker"
-    return "typing"
+def tg(method, payload=None, timeout=35):
+    return retry(_once, method, payload or {}, timeout)
 
 
 def initialize_users_registry():
@@ -227,54 +157,44 @@ def initialize_users_registry():
         return False
 
 
-# Run the migration only after its function has been defined.
-if users_collection is not None:
+def _ready():
+    global broadcasts
     initialize_users_registry()
+    broadcasts = Broadcasts(mongo_db.broadcasts, _once, OWNER_IDS)
+    _recover_broadcasts()
 
 
-def _mongo_maintenance_loop():
-    """Monitor MongoDB and reconnect automatically after transient outages."""
-    global mongo_client, mongo_db, media_bucket, mongo_ready, users_collection
-    while True:
-        if mongo_ready:
-            try:
-                mongo_client.admin.command("ping")
-            except Exception:
-                log.exception("MongoDB health check failed; reconnecting will be attempted")
-                mongo_ready = False
-        if not mongo_ready and MONGODB_URI:
-            try:
-                candidate = MongoClient(
-                    MONGODB_URI,
-                    serverSelectionTimeoutMS=5000,
-                    connectTimeoutMS=5000,
-                    socketTimeoutMS=8000,
-                    waitQueueTimeoutMS=5000,
-                )
-                candidate.admin.command("ping")
-                try:
-                    database = candidate.get_default_database()
-                except Exception:
-                    database = candidate["joinbot"]
-                if database is None:
-                    database = candidate["joinbot"]
-                mongo_client = candidate
-                mongo_db = database
-                media_bucket = GridFSBucket(database, bucket_name="joinbot_media")
-                users_collection = database.users
-                mongo_ready = True
-                initialize_users_registry()
-                log.info("MongoDB connection restored")
-            except Exception:
-                log.exception("MongoDB reconnect attempt failed")
-        time.sleep(30)
+def _recover_broadcasts():
+    if BOT_TOKEN:
+        try:
+            broadcasts.recover()
+        except Exception:
+            log.exception("Failed to load pending broadcasts")
+            timer = threading.Timer(5, _recover_broadcasts)
+            timer.daemon = True
+            timer.start()
 
 
-threading.Thread(
-    target=_mongo_maintenance_loop,
-    daemon=True,
-    name="joinbot-mongodb-monitor",
-).start()
+def _connect():
+    """Retry only a failed startup. PyMongo handles topology monitoring thereafter."""
+    global mongo_ready, mongo_db, users_collection, media_bucket
+    while not mongo_ready:
+        try:
+            mongo_client.admin.command("ping")
+            mongo_db = mongo_client.get_default_database(default="joinbot")
+            users_collection = mongo_db.users
+            media_bucket = GridFSBucket(mongo_db, bucket_name="joinbot_media")
+            mongo_ready = True
+        except Exception:
+            time.sleep(30)
+    _ready()
+
+
+if mongo_client is not None:
+    if mongo_ready:
+        _ready()
+    else:
+        threading.Thread(target=_connect, daemon=True).start()
 
 
 def get_registered_user_ids():
@@ -342,66 +262,6 @@ def _record_start_activity(user_id):
     _stat_inc("starts")
 
 
-def _broadcast_message(source_chat_id, source_message_id, action_chat_id, source_message, pin=False):
-    """Copy the original Telegram message; do not persist broadcast content."""
-    if not mongo_ready or users_collection is None:
-        return {"delivered": 0, "failed": 0, "total": 0, "error": "The database is temporarily unavailable"}
-    delivered = failed = 0
-    user_ids = get_registered_user_ids()
-    total = len(user_ids)
-    for destination_id in user_ids:
-        payload = {"chat_id": int(destination_id), "from_chat_id": int(source_chat_id), "message_id": int(source_message_id)}
-        # copyMessage does not automatically retain the source inline keyboard;
-        # pass it explicitly so URL/callback buttons are delivered with the copy.
-        reply_markup = source_message.get("reply_markup")
-        if reply_markup:
-            payload["reply_markup"] = reply_markup
-        result = tg("copyMessage", payload, timeout=35)
-        if result.get("ok"):
-            delivered += 1
-            if pin:
-                copied_id = (result.get("result") or {}).get("message_id")
-                if copied_id:
-                    pinned = tg("pinChatMessage", {"chat_id": int(destination_id), "message_id": int(copied_id), "disable_notification": True}, timeout=10)
-                    if not pinned.get("ok"):
-                        log.warning("Broadcast pin failed for user_id=%s: %s", destination_id, pinned.get("description"))
-            continue
-        retry_after = (result.get("parameters") or {}).get("retry_after")
-        if retry_after:
-            # Respect Telegram's explicit flood-control delay; no periodic background checks.
-            time.sleep(min(int(retry_after), 60))
-            result = tg("copyMessage", payload, timeout=35)
-        if result.get("ok"):
-            delivered += 1
-            if pin:
-                copied_id = (result.get("result") or {}).get("message_id")
-                if copied_id:
-                    pinned = tg("pinChatMessage", {"chat_id": int(destination_id), "message_id": int(copied_id), "disable_notification": True}, timeout=10)
-                    if not pinned.get("ok"):
-                        log.warning("Broadcast pin failed for user_id=%s: %s", destination_id, pinned.get("description"))
-        else:
-            failed += 1
-            log.warning("Broadcast copy failed for user_id=%s: %s", destination_id, result.get("description"))
-    return {"delivered": delivered, "failed": failed, "total": total}
-
-
-def _run_broadcast_in_background(source_chat_id, source_message_id, admin_chat_id, source_message, pin=False):
-    result = _broadcast_message(source_chat_id, source_message_id, admin_chat_id, source_message, pin=pin)
-    if result.get("error"):
-        send_text(admin_chat_id, "Broadcast could not start: " + result["error"])
-        return
-    send_text(
-        admin_chat_id,
-        "<b>Broadcast completed</b>\n\n"
-        "<i>Delivered:</i> <b>{:,}</b>\n"
-        "<i>Failed:</i> <b>{:,}</b>\n"
-        "<i>Total registered:</i> <b>{:,}</b>".format(
-            result["delivered"], result["failed"], result["total"]
-        ),
-        parse_mode="HTML",
-    )
-
-
 _START_SETTING_KEYS = {"start_caption", "start_media", "start_buttons", "about_enabled", "start_message"}
 _start_settings_cache = {"loaded_at": 0.0, "records": {}}
 
@@ -464,7 +324,7 @@ def get_join_message():
 
 
 def _message_metadata_precheck(message):
-    content_type = next((k for k in ("photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker") if message.get(k)), "text" if message.get("text") is not None else "other")
+    content_type = next((k for k in ("photo", "video", "animation", "document", "audio", "voice", "video_note", "sticker") if message.get(k)), "text" if message.get("text") is not None else "other")
     if content_type in ("text", "other"):
         return True
     item = message.get(content_type) or {}
@@ -492,7 +352,7 @@ def clear_join_message():
     if not mongo_ready:
         return False
     try:
-        result = mongo_db.settings.delete_one({"_id": "join_message"})
+        mongo_db.settings.delete_one({"_id": "join_message"})
         return True
     except Exception:
         log.exception("MongoDB join-message delete failed")
@@ -546,7 +406,7 @@ def _replace_vars_with_entities(template, entities, user, chat=None):
     bot_name = str(os.environ.get("BOT_DISPLAY_NAME", "")).strip()
     bot_username = str(os.environ.get("BOT_USERNAME", "")).strip().lstrip("@")
     # Resolve the bot profile once and reuse the one-hour cache for both name variables.
-    if not bot_name or not bot_username:
+    if ("{bot_name}" in text or "{bot_mention}" in text) and (not bot_name or not bot_username):
         profile_link = _bot_mention()
         import re
         match = re.search(r'<a href="https://t.me/([^"]+)">([^<]+)</a>', profile_link)
@@ -607,14 +467,10 @@ def _replace_vars_with_entities(template, entities, user, chat=None):
         pieces.append(value)
         new_char_pos += len(value)
         replacement_end = new_char_pos
-        # Keep any existing bold/italic/underline/monospace/etc. entity that covered the token.
-        for ea, eb, ent in converted:
-            if ea <= a and eb >= b:
-                adjusted = dict(ent)
-                adjusted["_char_start"] = replacement_start
-                adjusted["_char_end"] = replacement_end
-                added_entities.append(adjusted)
-        if link_entity:
+        if link_entity and not any(
+            ent["type"] in ("text_link", "text_mention", "code", "pre", "url") and ea < b and eb > a
+            for ea, eb, ent in converted
+        ):
             adjusted_link = dict(link_entity)
             adjusted_link["_char_start"] = replacement_start
             adjusted_link["_char_end"] = replacement_end
@@ -623,24 +479,25 @@ def _replace_vars_with_entities(template, entities, user, chat=None):
     pieces.append(text[cursor:])
     new_text = "".join(pieces)
     result_entities = []
-    # Map unaffected existing entities through all replacements.
+    def boundary(pos, right=False):
+        shift = 0
+        for start, end, _, value, _ in clean:
+            if pos <= start:
+                break
+            if pos < end:
+                return start + shift + (len(value) if right else 0)
+            shift += len(value) - (end - start)
+        return pos + shift
+
     for ea, eb, ent in converted:
-        covered = next((m for m in clean if ea <= m[0] and eb >= m[1]), None)
-        if covered:
-            continue
-        shift_a = sum(len(v) - (b - a) for a, b, _, v, _ in clean if b <= ea)
-        shift_b = sum(len(v) - (b - a) for a, b, _, v, _ in clean if b <= eb)
-        # If an entity crosses a token boundary, keep its range spanning the replacement.
-        a_new = ea + shift_a
-        b_new = eb + shift_b
-        if any(ea < a and eb > a for a, _, _, _, _ in clean):
-            a_new = ea + sum(len(v) - (b - a) for a, b, _, v, _ in clean if b <= ea)
+        a_new, b_new = boundary(ea), boundary(eb, True)
         if b_new > a_new:
-            result_entities.append({**ent, "offset": _utf16_len(new_text[:a_new]), "length": _utf16_len(new_text[a_new:b_new])})
+            result_entities.append({**ent, "offset": _utf16_len(new_text[:a_new]),
+                                    "length": _utf16_len(new_text[a_new:b_new])})
     for ent in added_entities:
         a, b = ent.pop("_char_start"), ent.pop("_char_end")
         result_entities.append({**ent, "offset": _utf16_len(new_text[:a]), "length": _utf16_len(new_text[a:b])})
-    return new_text, result_entities
+    return new_text, sorted(result_entities, key=lambda e: (e["offset"], -e["length"]))
 
 
 def _replace_vars(template, user, chat=None):
@@ -676,44 +533,9 @@ def _stat_inc(field):
     if not mongo_ready:
         return
     try:
-        mongo_db.stats.update_one({"_id": "global"}, {"$inc": {field: 1}, "$set": {"updated_at": datetime.utcnow()}}, upsert=True)
+        mongo_db.stats.update_one({"_id": "global"}, {"$inc": {field: 1}, "$set": {"updated_at": datetime.now(timezone.utc).replace(tzinfo=None)}}, upsert=True)
     except Exception:
         log.exception("Could not update stats")
-
-
-def _download_and_store_media(file_id, content_type):
-    """Download Telegram media once and persist the bytes in MongoDB GridFS."""
-    if not mongo_ready or not media_bucket or not file_id:
-        return None
-    try:
-        file_info = tg("getFile", {"file_id": file_id})
-        if not file_info.get("ok"):
-            log.error("Telegram getFile failed while saving message media: %s", file_info.get("description"))
-            return None
-        file_result = file_info.get("result") or {}
-        file_path = file_result.get("file_path")
-        if not file_path:
-            return None
-        reported_size = file_result.get("file_size")
-        if reported_size is not None and int(reported_size) > MAX_MEDIA_BYTES:
-            log.warning("Refusing %s media larger than 10 MiB (reported=%s bytes)", content_type, reported_size)
-            return None
-        response = telegram_http.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}", timeout=60)
-        response.raise_for_status()
-        media_bytes = response.content
-        if len(media_bytes) > MAX_MEDIA_BYTES:
-            log.warning("Refusing %s media larger than 10 MiB (downloaded=%s bytes)", content_type, len(media_bytes))
-            return None
-        stored_id = media_bucket.upload_from_stream(
-            f"joinbot-{content_type}-{os.path.basename(file_path)}",
-            media_bytes,
-            metadata={"content_type": content_type, "telegram_file_id": file_id,
-                      "file_size": len(media_bytes), "original_filename": os.path.basename(file_path)},
-        )
-        return str(stored_id)
-    except Exception:
-        log.error("Could not store message media in MongoDB (media transfer failed)")
-        return None
 
 
 def _send_stored_media(method, payload, media_id):
@@ -731,7 +553,7 @@ def _send_stored_media(method, payload, media_id):
             return {"ok": False, "description": "Saved media exceeds the 10 MiB limit"}
         mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
         media_key = {"sendPhoto":"photo", "sendVideo":"video", "sendDocument":"document",
-                     "sendAnimation":"animation", "sendAudio":"audio", "sendVoice":"voice", "sendSticker":"sticker"}.get(method)
+                     "sendAnimation":"animation", "sendAudio":"audio", "sendVoice":"voice", "sendSticker":"sticker", "sendVideoNote":"video_note"}.get(method)
         if media_key:
             payload[media_key] = "attach://mediafile"
         data = {}
@@ -750,12 +572,20 @@ def _send_stored_media(method, payload, media_id):
             elif value is not None:
                 import json
                 data[key] = json.dumps(value, ensure_ascii=False)
-        response = telegram_http.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}", data=data, files=files, timeout=90)
-        result = response.json()
-        if not result.get("ok"):
-            log.error("Telegram %s failed for stored media: %s", method, result.get("description"))
+        result = retry(_once, method, data, 90, files)
+        if result.get("ok") and media_key:
+            media = result["result"].get(media_key)
+            if isinstance(media, list):
+                media = media[-1] if media else None
+            if media and media.get("file_id"):
+                try:
+                    mongo_db.settings.update_many({"mongo_media_id": media_id},
+                        {"$set": {"telegram_file_id": media["file_id"]}})
+                    _invalidate_start_settings_cache()
+                except Exception:
+                    log.warning("Could not cache legacy file ID")
         return result
-    except Exception as exc:
+    except Exception:
         log.error("Could not send MongoDB-stored media (media transfer failed)")
         return {"ok": False, "description": "Media transfer failed"}
 
@@ -812,6 +642,10 @@ def _copy_saved_message(doc, destination_chat_id, user, chat=None, override_text
     if not media_key or not method:
         return {"ok": False, "description": f"Unsupported saved media type: {content_type}"}
     payload[media_key] = original_file_id if original_file_id else "attach://mediafile"
+    if doc.get("has_media_spoiler"):
+        payload["has_spoiler"] = True
+    if doc.get("show_caption_above_media"):
+        payload["show_caption_above_media"] = True
     if caption is not None:
         if override_text is not None and override_parse_mode:
             payload["caption"] = caption
@@ -827,13 +661,13 @@ def _copy_saved_message(doc, destination_chat_id, user, chat=None, override_text
     return tg(method, payload) if original_file_id else _send_stored_media(method, payload, media_id)
 
 def _message_metadata(message):
-    """Save message text/entities/keyboard and store media bytes in MongoDB GridFS."""
-    media_fields = ("photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker")
+    """Retain Telegram file references and the original formatting."""
+    media_fields = ("photo", "video", "animation", "document", "audio", "voice", "video_note", "sticker")
     content_type = next((k for k in media_fields if message.get(k)), "text" if message.get("text") is not None else "other")
     if content_type == "other":
         return None
     metadata = {
-        "saved_at": datetime.utcnow(),
+        "saved_at": datetime.now(timezone.utc).replace(tzinfo=None),
         "text": message.get("text"),
         "entities": message.get("entities"),
         "caption": message.get("caption"),
@@ -842,42 +676,23 @@ def _message_metadata(message):
         "content_type": content_type,
     }
     if content_type != "text":
-        if not mongo_ready or not media_bucket:
-            return None
         item = message.get(content_type) or {}
         if content_type == "photo":
             photos = message.get("photo") or []
             file_id = photos[-1].get("file_id") if photos else None
         else:
             file_id = item.get("file_id")
-        stored_media_id = _download_and_store_media(file_id, content_type)
-        if not stored_media_id:
+        if not file_id:
             return None
-        metadata["mongo_media_id"] = stored_media_id
+        for flag in ("has_media_spoiler", "show_caption_above_media"):
+            if message.get(flag):
+                metadata[flag] = True
         metadata["telegram_file_id"] = file_id
         if content_type == "photo":
             metadata["media_file_unique_id"] = (photos[-1].get("file_unique_id") if photos else None)
         else:
             metadata["media_file_unique_id"] = item.get("file_unique_id")
     return metadata
-
-
-_SMALL_CAPS_TRANSLATION = str.maketrans({
-    "a": "ᴀ", "b": "ʙ", "c": "ᴄ", "d": "ᴅ", "e": "ᴇ", "f": "ꜰ",
-    "g": "ɢ", "h": "ʜ", "i": "ɪ", "j": "ᴊ", "k": "ᴋ", "l": "ʟ",
-    "m": "ᴍ", "n": "ɴ", "o": "ᴏ", "p": "ᴘ", "q": "ꞯ", "r": "ʀ",
-    "s": "ꜱ", "t": "ᴛ", "u": "ᴜ", "v": "ᴠ", "w": "ᴡ", "x": "x",
-    "y": "ʏ", "z": "ᴢ",
-    "A": "ᴀ", "B": "ʙ", "C": "ᴄ", "D": "ᴅ", "E": "ᴇ", "F": "ꜰ",
-    "G": "ɢ", "H": "ʜ", "I": "ɪ", "J": "ᴊ", "K": "ᴋ", "L": "ʟ",
-    "M": "ᴍ", "N": "ɴ", "O": "ᴏ", "P": "ᴘ", "Q": "ꞯ", "R": "ʀ",
-    "S": "ꜱ", "T": "ᴛ", "U": "ᴜ", "V": "ᴠ", "W": "ᴡ", "X": "x",
-    "Y": "ʏ", "Z": "ᴢ",
-})
-
-
-def _small_caps(value):
-    return str(value or "").translate(_SMALL_CAPS_TRANSLATION)
 
 
 def _start_caption_record():
@@ -902,6 +717,10 @@ def _start_media_record():
     return legacy if legacy and legacy.get("content_type") not in (None, "text") else None
 
 
+def _button_style(button):
+    return {k: button[k] for k in ("style", "icon_custom_emoji_id") if k in button}
+
+
 def _start_button_records():
     doc = _db_get("start_buttons")
     if doc is not None:
@@ -914,7 +733,7 @@ def _start_button_records():
     for row in (legacy.get("reply_markup") or {}).get("inline_keyboard") or []:
         for button in row:
             if isinstance(button, dict) and button.get("url"):
-                values.append({"text": button.get("text") or "Open", "url": button["url"], "enabled": True})
+                values.append({"text": button.get("text") or "Open", **_button_style(button), "url": button["url"], "enabled": True})
             if len(values) == 4:
                 return values
     return values
@@ -953,7 +772,7 @@ def _migrate_legacy_start_settings():
             for row in (legacy.get("reply_markup") or {}).get("inline_keyboard") or []:
                 for button in row:
                     if isinstance(button, dict) and button.get("url"):
-                        urls.append({"text": button.get("text") or "Open",
+                        urls.append({"text": button.get("text") or "Open", **_button_style(button),
                                      "url": button["url"], "enabled": True})
                     if len(urls) == 4:
                         break
@@ -971,34 +790,40 @@ def _migrate_legacy_start_settings():
 
 def _start_prompt_text(kind, slot=None, step=None):
     variables = (
-        "\n\n<i><b>Available variables</b>\n"
+        "\n\n<i><b>Available variables</b></i>\n"
         "<code>{user_name}</code> — <i>your Telegram display name</i>\n"
         "<code>{mention}</code> — <i>your clickable Telegram mention</i>\n"
         "<code>{bot_name}</code> — <i>the bot's display name</i>\n"
         "<code>{bot_mention}</code> — <i>the bot's clickable profile link</i>"
     )
     if kind == "caption":
-        return "<i>Send The New Caption text.</i>" + variables
+        return "<i>Send the new welcome caption as a text message.</i>" + variables
     if kind == "media":
         return "<i>Only GIFs and images are supported. Send the new start media here.</i>"
     if step == "url":
-        return f"<i>Now send the URL for Start Message Button {slot}.</i>"
-    return f"<i>Send text for Start Message Button {slot}.</i>"
+        return f"<i>Send the full website URL to open when someone taps button {slot}.</i>"
+    return f"<i>Send the label to display on button {slot} in your welcome message.</i>"
 
 
 def _edit_start_setup_prompt(setup, text):
     """Edit the active owner panel in place instead of creating prompt messages."""
+    kind = setup["kind"]
+    parent = "buttons" if kind == "button" else kind
+    if kind == "button" and setup["step"] == "url":
+        parent = f'button:{setup["slot"]}'
     result = tg("editMessageText", {
         "chat_id": int(setup["chat_id"]),
         "message_id": int(setup["message_id"]),
-        "text": text,
+        "text": f"<b><u>EDIT {kind.upper()}</u></b>\n\n{text}",
         "parse_mode": "HTML",
-        "reply_markup": {"inline_keyboard": []},
+        "reply_markup": _route({"inline_keyboard": [[{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "startcfg:" + parent}]]}, setup["chat_id"]),
         "disable_web_page_preview": True,
     }, timeout=10)
     error = str((result or {}).get("description") or "").lower()
     if result and "message is not modified" in error:
         return {"ok": True, "description": "Message is not modified"}
+    if not result.get("ok"):
+        _clear_start_setup(setup["chat_id"])
     return result
 
 
@@ -1010,13 +835,6 @@ def _clear_start_setup(user_id):
             "chat_id": int(setup["chat_id"]),
             "message_id": int(setup["prompt_message_id"]),
         }, timeout=8)
-
-
-def _cancel_start_setup(user_id):
-    state = start_setup_pending.get(int(user_id))
-    _clear_start_setup(user_id)
-    if state:
-        _edit_start_panel(state["chat_id"], state["message_id"], "main")
 
 
 def _delete_user_input(message):
@@ -1056,36 +874,14 @@ def _remove_gridfs_media(doc):
             log.warning("Could not remove replaced Start media from GridFS")
 
 
-def _join_settings_keyboard():
-    return {
-        "inline_keyboard": [
-            [{"text": "sᴇᴛ ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "joincfg:set"}],
-            [{"text": "ᴘʀᴇᴠɪᴇᴡ ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "joincfg:preview"}],
-            [{"text": "ʀᴇᴍᴏᴠᴇ ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "joincfg:remove"}],
-        ]
-    }
-
-
 def _default_about_text():
     """Render the About copy owned exclusively by about.py."""
     return build_about_text(_bot_mention())
 
 
-def _with_about_button(reply_markup, callback_data="about:open"):
-    """Place stateless About navigation above the two fixed custom-button rows."""
-    markup = dict(reply_markup or {})
-    rows = [list(row) for row in (markup.get("inline_keyboard") or []) if isinstance(row, list)]
-    rows = [[button for button in row if not (
-        isinstance(button, dict) and button.get("callback_data") in {"about:open", "about:back"}
-    )] for row in rows]
-    rows = [row for row in rows if row]
-    markup["inline_keyboard"] = [[{"text": "ᴀʙᴏᴜᴛ", "callback_data": callback_data}], *rows]
-    return markup
-
-
 def _about_page_keyboard(callback_data="about:back"):
     """Show only the stateless Back button while an About page is open."""
-    return {"inline_keyboard": [[{"text": "ʙᴀᴄᴋ", "callback_data": callback_data}]]}
+    return {"inline_keyboard": [[{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": callback_data}]]}
 
 
 def _about_enabled():
@@ -1111,7 +907,7 @@ def _start_button_keyboard():
         for index in range(base, base + 2):
             item = buttons[index] if index < len(buttons) else {}
             if _start_button_enabled(item):
-                row.append({"text": str(item.get("text") or ""), "url": str(item.get("url") or "")})
+                row.append({"text": item["text"], "url": item["url"], **_button_style(item)})
         if row:
             rows.append(row)
     if _about_enabled():
@@ -1120,7 +916,7 @@ def _start_button_keyboard():
 
 
 def _start_settings_keyboard(page="main", back_to_settings=False):
-    caption, media, buttons = _start_caption_record(), _start_media_record(), _start_button_records()
+    buttons = _start_button_records()
     if page == "caption":
         return {"inline_keyboard": [
             [{"text": "ᴇᴅɪᴛ", "callback_data": "startcfg:caption_edit"},
@@ -1165,10 +961,10 @@ def _start_panel_text(page="main", notice=None):
     media_state = "Added ✅" if media and media.get("content_type") else "None ❌"
     if page == "caption":
         body = ("<b><u>CAPTION</u></b>\n\n"
-                "<i>Customize your bot's start message Caption.</i>")
+                "<i>Edit the welcome caption or restore the default text for /start.</i>")
     elif page == "media":
         body = ("<b><u>MEDIA</u></b>\n\n"
-                "<i>Include an image or GIF with your start message.</i>")
+                "<i>Choose an image or GIF to display with your welcome message.</i>")
     elif page == "buttons":
         states = []
         for index in range(4):
@@ -1187,11 +983,21 @@ def _start_panel_text(page="main", notice=None):
     return (f"<i>{html.escape(notice)}</i>\n\n" if notice else "") + body
 
 
+def _route(markup, owner):
+    # Carry the root in the callback itself, including after a process restart.
+    if owner in nested_panels:
+        for row in markup["inline_keyboard"]:
+            for button in row:
+                if button["callback_data"].startswith("startcfg:"):
+                    button["callback_data"] = "nested:" + button["callback_data"]
+    return markup
+
+
 def _edit_start_panel(chat_id, message_id, page="main", notice=None):
     return tg("editMessageText", {
         "chat_id": int(chat_id), "message_id": int(message_id),
         "text": _start_panel_text(page, notice), "parse_mode": "HTML",
-        "reply_markup": _start_settings_keyboard(page, back_to_settings=(page == "main" and bool(start_back_to_settings))), "disable_web_page_preview": True,
+        "reply_markup": _route(_start_settings_keyboard(page, back_to_settings=(page == "main" and chat_id in nested_panels)), chat_id), "disable_web_page_preview": True,
     })
 
 
@@ -1247,7 +1053,8 @@ def _edit_start_message_back(message, user):
     """Restore the original Start text/caption and About button in the same message."""
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
-    content_field, original_text, entities, parse_mode = _start_content_for_edit(user)
+    _, original_text, entities, parse_mode = _start_content_for_edit(user)
+    content_field = "text" if message.get("text") is not None else "caption"
     keyboard = _start_keyboard_for_edit()
     if content_field == "text":
         payload = {
@@ -1276,6 +1083,9 @@ def _edit_start_message_back(message, user):
     return tg("editMessageCaption", payload)
 
 
+default_photo = None
+
+
 def _send_saved_start(chat_id, user):
     """Send the active caption/media configuration and the four fixed URL button slots."""
     _migrate_legacy_start_settings()
@@ -1301,26 +1111,32 @@ def _send_saved_start(chat_id, user):
 
     image_path = os.path.join(os.path.dirname(__file__), "assets", "default_start.jpg")
     if os.path.isfile(image_path):
-        try:
-            data = {"chat_id": str(int(chat_id)), "caption": caption,
-                    "reply_markup": __import__("json").dumps(keyboard, ensure_ascii=False)}
-            if parse_mode:
-                data["parse_mode"] = parse_mode
-            elif entities:
-                data["caption_entities"] = __import__("json").dumps(entities, ensure_ascii=False)
-            with open(image_path, "rb") as photo:
-                response = telegram_http.post(
-                    f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto", data=data,
-                    files={"photo": ("default_start.jpg", photo, "image/jpeg")}, timeout=25,
-                )
-            result = response.json()
-            if result.get("ok"):
+        payload = {"chat_id": chat_id, "caption": caption, "reply_markup": keyboard}
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        elif entities:
+            payload["caption_entities"] = entities
+        global default_photo
+        if default_photo:
+            result = tg("sendPhoto", dict(payload, photo=default_photo))
+            if result.get("error_code") != 400 or "file" not in result.get("description", "").lower():
                 return result
-            log.error("Default Start image send failed: %s", result.get("description"))
-        except Exception:
-            log.error("Default Start image send failed; falling back to text")
+            default_photo = None
+        import json
+        data = {key: json.dumps(value, ensure_ascii=False) if isinstance(value, (list, dict))
+                else value for key, value in payload.items()}
+        with open(image_path, "rb") as photo:
+            result = retry(_once, "sendPhoto", data, 25,
+                           {"photo": ("default_start.jpg", photo.read(), "image/jpeg")})
+        if result.get("ok"):
+            photos = result["result"].get("photo") or []
+            if photos:
+                default_photo = photos[-1].get("file_id")
+            return result
+        if result.get("unknown"):
+            return result
     if parse_mode:
-        return send_text(chat_id, caption, parse_mode="HTML", disable_web_page_preview=True, reply_markup=keyboard)
+        return tg("sendMessage", dict(chat_id=chat_id, text=caption, parse_mode="HTML", disable_web_page_preview=True, reply_markup=keyboard))
     return tg("sendMessage", {"chat_id": int(chat_id), "text": caption, "entities": entities or [],
                               "disable_web_page_preview": True, "reply_markup": keyboard})
 
@@ -1335,15 +1151,11 @@ def send_text(chat_id, text, **kwargs):
     if "parse_mode" not in kwargs and not kwargs.get("entities"):
         import html
         plain = str(text or "")
-        lowered = plain.lower()
-        is_success = any(word in lowered for word in ("successfully", " successfully", "saved", "restored", "updated", "removed", "added", "enabled", "disabled"))
-        if is_success and not any(mark in plain for mark in ("✨", "✅", "🎉")) and not any(word in lowered for word in ("could not", "failed", "error", "unavailable")):
-            plain = "✨ " + plain
         text = "<i>" + html.escape(plain) + "</i>"
         kwargs["parse_mode"] = "HTML"
     payload = {"chat_id": int(chat_id), "text": text}
     payload.update(kwargs)
-    return tg("sendMessage", payload)
+    return _remember(chat_id, tg("sendMessage", payload))
 
 
 def is_global_admin(user_id):
@@ -1352,10 +1164,9 @@ def is_global_admin(user_id):
 
 def _send_owner_commands_panel(chat_id, user_id):
     """Send the fresh command panel first, then clean up the previous panel."""
-    previous_message_id = owner_commands_panels.get(int(user_id))
     panel_text = (
-        "<i>✦ <b>ᴏᴡɴᴇʀ ᴄᴏᴍᴍᴀɴᴅs</b>\n\n"
-        "<b>/start</b> — Start the Adventure ✨\n"
+        "<i><b><u>OWNER COMMANDS</u></b>\n\n"
+        "<b>/start</b> — Show the welcome message\n"
         "<b>/settings</b> — Open bot settings\n"
         "<b>/setstart</b> — Configure the Start message\n"
         "<b>/default</b> — Restore built-in Start defaults\n"
@@ -1364,45 +1175,63 @@ def _send_owner_commands_panel(chat_id, user_id):
         "<b>/broadcast</b> — Copy a message to registered users\n"
         "<b>/pbroadcast</b> — Broadcast and pin a message in user chats\n"
         "<b>/stats</b> — View bot statistics\n"
-        "<b>/cancel</b> — Cancel the active setup\n"
+        "<b>/cancel</b> — Cancel setup or an active broadcast\n"
         "<b>/commands</b> — Refresh this command panel</i>"
     )
     result = send_text(chat_id, panel_text, parse_mode="HTML", disable_web_page_preview=True)
-    sent = (result or {}).get("result") or {}
-    if result and result.get("ok") and sent.get("message_id"):
-        owner_commands_panels[int(user_id)] = int(sent["message_id"])
-        if previous_message_id and int(previous_message_id) != int(sent["message_id"]):
-            tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(previous_message_id)}, timeout=8)
-    # Keep the previous panel reference if sending the fresh panel fails.
     return result
 
 
-def _cancel_broadcast_wait(user_id, chat_id=None, notify=False):
-    user_id = int(user_id)
-    broadcast_pending.discard(user_id)
-    timer = broadcast_timers.pop(user_id, None)
+def _sent(result):
+    return (result.get("result") or {}).get("message_id") if result and result.get("ok") else None
+
+
+def _delete(chat, ids):
+    ids = list(dict.fromkeys(i for i in ids if i))
+    for start in range(0, len(ids), 100):
+        tg("deleteMessages", {"chat_id": chat, "message_ids": ids[start:start+100]})
+
+
+def _remember(chat, result):
+    mid = _sent(result)
+    if mid and chat in OWNER_IDS:
+        page_messages.setdefault(chat, set()).add(mid)
+    return result
+
+
+def _forget_inputs(uid):
+    timer = broadcast_timers.pop(uid, None)
     if timer:
         timer.cancel()
-    prompt_id = broadcast_prompts.pop(user_id, None)
-    if prompt_id and chat_id:
-        tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(prompt_id)}, timeout=8)
-    broadcast_modes.pop(user_id, None)
-    if notify and chat_id:
-        send_text(chat_id, "<i>✨ Broadcast cancelled because no message was received within 30 seconds.</i>", parse_mode="HTML")
+    broadcast_pending.discard(uid)
+    broadcast_prompts.pop(uid, None)
+    broadcast_modes.pop(uid, None)
+    settings_prompts.pop(uid, None)
+    joinmessage_pending.discard(uid)
+    _clear_start_setup(uid)
 
 
-def _broadcast_wait_expired(user_id, chat_id):
-    if user_id in broadcast_pending:
-        _cancel_broadcast_wait(user_id, chat_id=chat_id, notify=True)
+def _leave_page(uid):
+    _forget_inputs(uid)
+    _delete(uid, page_messages.pop(uid, set()))
+
+
+def _broadcast_wait_expired(uid, expected):
+    with ui_lock:
+        if broadcast_prompts.get(uid) != expected:
+            return
+        _forget_inputs(uid)
+        send_text(uid, "Broadcast cancelled because no message arrived within 30 seconds.")
+        _delete(uid, [expected])
+        page_messages.get(uid, set()).discard(expected)
 
 
 def _clear_settings_prompt(user_id, chat_id=None):
-    user_id = int(user_id)
-    prompt_id = settings_prompts.pop(user_id, None)
-    with joinmessage_lock:
-        joinmessage_pending.discard(user_id)
-    if prompt_id and chat_id:
-        tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(prompt_id)}, timeout=8)
+    mid = settings_prompts.pop(user_id, None)
+    joinmessage_pending.discard(user_id)
+    if mid:
+        page_messages.get(user_id, set()).discard(mid)
+        _delete(user_id, [mid])
 
 
 def _settings_keyboard(page="main", back_to_settings=True):
@@ -1421,168 +1250,52 @@ def _settings_keyboard(page="main", back_to_settings=True):
         [{"text": "ᴊᴏɪɴ ᴍᴇssᴀɢᴇ", "callback_data": "settings:join"}],
     ]}
 def _settings_page_text(page="main"):
-    mention = _bot_mention()
     if page == "join":
         state = "Enabled ✅" if get_join_message() else "Not Set ❌"
         return ("<b><u>JOIN MESSAGE</u></b>\n\n"
                 f"<i>Status: <b>{state}</b></i>\n\n"
                 "<i>Manage the message delivered after a join request is approved.</i>")
     return ("<b><u>SETTINGS</u></b>\n\n"
-            f"<i>✰ Name: {mention}</i>\n\n"
-            "<i>Access/Manage Bot using the following options below.</i>")
+            f"<i>✰ Name: {_bot_mention()}</i>\n\n"
+            "<i>Manage the welcome message and the message sent after approval.</i>")
 
 
 def _show_settings_panel(chat_id, user_id, page="main", direct=False):
-    user_id = int(user_id)
-    # Button navigation edits the existing panel; command invocation (direct)
-    # sends a fresh panel before retiring the old one.
-    message_id = None if direct else (settings_panels.get(user_id) or start_settings_panels.get(user_id))
-    if message_id:
-        result = tg("editMessageText", {"chat_id": int(chat_id), "message_id": int(message_id),
-            "text": _settings_page_text(page), "parse_mode": "HTML",
-            "reply_markup": _settings_keyboard(page, back_to_settings=(page != "join" or not direct or bool(join_back_to_settings))), "disable_web_page_preview": True}, timeout=10)
-        error = str((result or {}).get("description") or "").lower()
-        if result and (result.get("ok") or "message is not modified" in error):
-            return result
-        settings_panels.pop(user_id, None)
-        start_settings_panels.pop(user_id, None)
-    result = send_text(chat_id, _settings_page_text(page), parse_mode="HTML",
-        reply_markup=_settings_keyboard(page, back_to_settings=(page != "join" or not direct or bool(join_back_to_settings))), disable_web_page_preview=True)
-    sent = (result or {}).get("result") or {}
-    if result and result.get("ok") and sent.get("message_id"):
-        fresh_id = int(sent["message_id"])
-        previous_id = settings_panels.get(user_id) or start_settings_panels.get(user_id)
-        settings_panels[user_id] = fresh_id
-        start_settings_panels[user_id] = fresh_id
-        if direct and previous_id and previous_id != fresh_id:
-            tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(previous_id)}, timeout=8)
-    return result
+    fields = dict(text=_settings_page_text(page), parse_mode="HTML",
+                  reply_markup=_settings_keyboard(page, user_id in nested_panels and not direct),
+                  disable_web_page_preview=True)
+    if direct:
+        return send_text(chat_id, **fields)
+    return tg("editMessageText", dict(chat_id=chat_id, message_id=settings_panels[user_id], **fields))
 
 
-def _cleanup_previous_owner_panels(user_id, chat_id, fresh_commands_id):
-    """Remove only bot-owned panels after the fresh /commands panel is visible."""
-    user_id = int(user_id)
-    for panel_map in (settings_panels, start_settings_panels):
-        old_message_id = panel_map.pop(user_id, None)
-        if old_message_id and int(old_message_id) != int(fresh_commands_id):
-            tg("deleteMessage", {
-                "chat_id": int(chat_id),
-                "message_id": int(old_message_id),
-            }, timeout=8)
-
-
-def _cancel_owner_work(user_id, chat_id):
-    _cancel_broadcast_wait(user_id, chat_id=chat_id)
-    _clear_settings_prompt(user_id, chat_id=chat_id)
-    _clear_start_setup(user_id)
-    with startmessage_lock:
-        startmessage_pending.discard(user_id)
-    with joinmessage_lock:
-        joinmessage_pending.discard(user_id)
-
-
-def handle_admin_message(message):
-    chat = message.get("chat") or {}
-    user = message.get("from") or {}
-    user_id = int(user.get("id") or 0)
-    chat_id = int(chat.get("id") or 0)
-    if chat.get("type") != "private":
-        return
-    text = str(message.get("text") or "").strip()
-    command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
-
+def _command(uid, user, command):
+    chat_id = uid
     if command == "/start":
-        if is_global_admin(user_id):
-            _cancel_owner_work(user_id, chat_id)
-        start_result = _send_saved_start(chat_id, user)
-        if not start_result or not start_result.get("ok"):
-            log.error(
-                "Start reply failed for private chat: error_code=%s description=%s",
-                (start_result or {}).get("error_code"),
-                str((start_result or {}).get("description") or "No Telegram API result").replace(BOT_TOKEN, "[REDACTED]"),
-            )
-        elif is_global_admin(user_id):
-            _delete_user_input(message)
-        threading.Thread(
-            target=_record_start_activity,
-            args=(user_id,),
-            daemon=True,
-            name=f"start-record-{user_id}",
-        ).start()
-        return
-    if not is_global_admin(user_id):
-        return
-    # Owner command handling is branch-local: publish the new UI before cleanup.\n    if command == "/commands":
-        # Always publish the fresh panel first. Do not clean anything if Telegram
-        # could not deliver it, so the owner never loses the only working panel.
-        panel_result = _send_owner_commands_panel(chat_id, user_id)
-        if panel_result and panel_result.get("ok"):
-            fresh_id = int(((panel_result.get("result") or {}).get("message_id") or 0))
-            _cancel_owner_work(user_id, chat_id)
-            if fresh_id:
-                _cleanup_previous_owner_panels(user_id, chat_id, fresh_id)
-            with startmessage_lock:
-                startmessage_pending.discard(user_id)
-            with joinmessage_lock:
-                joinmessage_pending.discard(user_id)
-            broadcast_pending.discard(user_id)
-            _delete_user_input(message)
-        return
-    if command == "/settings":
-        result = _show_settings_panel(chat_id, user_id, "main", direct=True)
-        if result and result.get("ok"):
-            _clear_settings_prompt(user_id, chat_id=chat_id)
-            _cancel_start_setup(user_id)
-            with startmessage_lock:
-                startmessage_pending.discard(user_id)
-            with joinmessage_lock:
-                joinmessage_pending.discard(user_id)
-            _cancel_broadcast_wait(user_id, chat_id=chat_id)
-            _delete_user_input(message)
-        return
+        result = _send_saved_start(uid, user)
+        threading.Thread(target=_record_start_activity, args=(uid,), daemon=True).start()
+        return result
+    if command == "/commands":
+        return _send_owner_commands_panel(uid, uid)
+    if command in ("/settings", "/joinmessage"):
+        return _show_settings_panel(uid, uid, "join" if command == "/joinmessage" else "main", direct=True)
     if command == "/setstart":
-        start_back_to_settings.discard(user_id)
         _migrate_legacy_start_settings()
-        sent_panel = send_text(chat_id, _start_panel_text("main"), parse_mode="HTML",
-                                reply_markup=_start_settings_keyboard("main"), disable_web_page_preview=True)
-        sent_message = (sent_panel or {}).get("result") or {}
-        if sent_panel and sent_panel.get("ok") and sent_message.get("message_id"):
-            fresh_id = int(sent_message["message_id"])
-            previous_id = start_settings_panels.get(int(user_id)) or settings_panels.get(int(user_id))
-            start_settings_panels[int(user_id)] = fresh_id
-            settings_panels[int(user_id)] = fresh_id
-            # Fresh panel is visible; now clear previous prompts, setup state and panel.
-            _clear_settings_prompt(user_id, chat_id=chat_id)
-            _cancel_start_setup(user_id)
-            _cancel_broadcast_wait(user_id, chat_id=chat_id)
-            with startmessage_lock:
-                startmessage_pending.discard(user_id)
-            with joinmessage_lock:
-                joinmessage_pending.discard(user_id)
-            if previous_id and previous_id != fresh_id:
-                tg("deleteMessage", {"chat_id": int(chat_id), "message_id": int(previous_id)}, timeout=8)
-            _delete_user_input(message)
-        return
+        return send_text(uid, _start_panel_text(), parse_mode="HTML",
+                         reply_markup=_start_settings_keyboard(), disable_web_page_preview=True)
     if command == "/default":
-        _cancel_start_setup(user_id)
-        with startmessage_lock:
-            startmessage_pending.discard(user_id)
-        with joinmessage_lock:
-            joinmessage_pending.discard(user_id)
-        broadcast_pending.discard(user_id)
         if not mongo_ready:
-            send_text(chat_id, "<i>The database is temporarily unavailable. Please try again later.</i>", parse_mode="HTML")
-            return
+            return send_text(uid, "The database is temporarily unavailable. Please try again later.")
         try:
             _migrate_legacy_start_settings()
-            _remove_gridfs_media(_start_media_record())
+            previous = _start_media_record()
             mongo_db.settings.delete_many({"_id": {"$in": ["start_message", "start_caption", "start_media", "start_buttons"]}})
             _invalidate_start_settings_cache()
-            send_text(chat_id, "<i>✨ Built-in default /start message is now active.</i>", parse_mode="HTML")
+            _remove_gridfs_media(previous)
         except Exception:
             log.exception("Could not restore default /start message")
-            send_text(chat_id, "❌ Could not restore the default. Please check MongoDB.")
-        return
+            return send_text(uid, "Could not restore the default welcome message.")
+        return send_text(uid, "✨ The default welcome message has been restored.")
     if command == "/stats":
         stats = mongo_db.stats.find_one({"_id": "global"}) if mongo_ready else {}
         uptime = max(0, int(time.time() - started_at))
@@ -1590,7 +1303,7 @@ def handle_admin_message(message):
         mins = rem // 60
         user_count = len(get_registered_user_ids()) if users_collection is not None else 0
         lines = [
-            "✦ <b><i>JOINBOT • LIVE STATISTICS</i></b>",
+            "<b><u>JOINBOT STATISTICS</u></b>",
             "",
             f"🗄️ <i>Database</i>  <b>{'🟢 Connected' if mongo_ready else '🔴 Unavailable'}</b>",
             f"👥 <i>Registered users</i>  <b>{user_count:,}</b>",
@@ -1602,77 +1315,96 @@ def handle_admin_message(message):
             "",
             f"⏱ <i>Process uptime</i>  <b>{hours}h {mins}m</b>",
         ]
-        send_text(chat_id, "\n".join(lines), parse_mode="HTML")
-        return
-    if command == "/joinmessage":
-        join_back_to_settings.discard(user_id)
-        result = _show_settings_panel(chat_id, user_id, "join", direct=True)
-        if result and result.get("ok"):
-            _clear_settings_prompt(user_id, chat_id=chat_id)
-            _cancel_start_setup(user_id)
-            with startmessage_lock:
-                startmessage_pending.discard(user_id)
-            _cancel_broadcast_wait(user_id, chat_id=chat_id)
-            _delete_user_input(message)
-        return
+        if mongo_ready:
+            report = mongo_db.broadcasts.find_one({"_id": uid}, {"state":1,"delivered":1,"failed":1,"pin_failed":1})
+            if report:
+                lines.extend(["", f"Last broadcast ({report['state']})",
+                              f"Delivered: {report['delivered']:,} · Failed: {report['failed']:,} · Pin failures: {report['pin_failed']:,}"])
+        return send_text(chat_id, "<i>" + "\n".join(lines).replace("<i>", "").replace("</i>", "") + "</i>", parse_mode="HTML")
     if command == "/cancel":
-        setup = start_setup_pending.get(user_id)
-        _clear_start_setup(user_id)
-        if setup:
-            _edit_start_panel(setup["chat_id"], setup["message_id"], "main")
-            _delete_user_input(message)
-        with joinmessage_lock:
-            joinmessage_pending.discard(user_id)
-        with startmessage_lock:
-            startmessage_pending.discard(user_id)
-        _cancel_broadcast_wait(user_id, chat_id=chat_id)
-        if not setup:
-            send_text(chat_id, "<i>Cancelled. No changes were made.</i>", parse_mode="HTML")
-        return
+        stopped = broadcasts and broadcasts.cancel(uid)
+        _forget_inputs(uid)
+        return send_text(uid, "✨ Broadcast cancelled." if stopped else "✨ Setup cancelled. Your saved settings are unchanged.")
     if command == "/empty":
-        _cancel_start_setup(user_id)
-        with joinmessage_lock:
-            joinmessage_pending.discard(user_id)
-        with startmessage_lock:
-            startmessage_pending.discard(user_id)
-        broadcast_pending.discard(user_id)
         if clear_join_message():
-            send_text(chat_id, "The saved join message has been disabled.")
-        else:
-            send_text(chat_id, "Could not remove the saved Join Message. Please try again later.")
-        return
+            return send_text(uid, "✨ The saved join message has been disabled.")
+        return send_text(uid, "Could not remove the join message. Please try again later.")
     if command in ("/broadcast", "/pbroadcast"):
-        pin_mode = command == "/pbroadcast"
-        broadcast_pending.add(user_id)
-        broadcast_modes[user_id] = pin_mode
-        prompt = send_text(chat_id,
-            "<i>Send the message to broadcast to all registered users. "
-            + ("It will also be pinned in each user's chat. " if pin_mode else "")
-            + "Formatting, media and inline buttons will be preserved. Reply within 30 seconds or send /cancel.</i>",
-            parse_mode="HTML")
-        prompt_message = (prompt or {}).get("result") or {}
-        if prompt and prompt.get("ok") and prompt_message.get("message_id"):
-            broadcast_prompts[user_id] = int(prompt_message["message_id"])
-        timer = threading.Timer(30.0, _broadcast_wait_expired, args=(user_id, chat_id))
-        timer.daemon = True
-        broadcast_timers[user_id] = timer
-        timer.start()
-        _delete_user_input(message)
-        return
+        return send_text(uid, "Send the message to broadcast to all registered users. "
+                         + ("It will be pinned in each chat. " if command == "/pbroadcast" else "")
+                         + "Formatting, media and inline buttons will be preserved. Reply within 30 seconds or send /cancel.")
 
-    if user_id in broadcast_pending:
-        pin_mode = bool(broadcast_modes.get(user_id))
-        _cancel_broadcast_wait(user_id, chat_id=chat_id)
-        if message.get("message_id") and not message.get("from", {}).get("is_bot"):
-            send_text(chat_id, "<i>Broadcast started. I will send you the delivery report when it finishes.</i>", parse_mode="HTML")
-            threading.Thread(target=_run_broadcast_in_background,
-                args=(chat_id, message["message_id"], chat_id, message, pin_mode),
-                daemon=True, name=f"joinbot-broadcast-{user_id}").start()
-            _delete_user_input(message)
-        else:
-            _delete_user_input(message)
-            send_text(chat_id, "<i>Please send a message to broadcast, or use /cancel.</i>", parse_mode="HTML")
+
+def handle_admin_message(message):
+    chat = message.get("chat") or {}
+    user = message.get("from") or {}
+    user_id = chat_id = user.get("id")
+    if not user_id or chat.get("type") != "private" or chat.get("id") != user_id:
         return
+    text = (message.get("text") or "").strip()
+    if text.startswith("/"):
+        command = text.split()[0].split("@", 1)[0].lower()
+        if command != "/start" and not is_global_admin(user_id):
+            return
+        with ui_lock:
+            old = set(page_messages.get(user_id, ()))
+            previous = settings_panels.get(user_id)
+            result = _command(user_id, user, command)
+            fresh = _sent(result)
+            if not fresh:
+                if command in ("/broadcast", "/pbroadcast"):
+                    _forget_inputs(user_id)
+                return
+            _forget_inputs(user_id)
+            nested_panels.discard(user_id)
+            page_messages.pop(user_id, None)
+            settings_panels.pop(user_id, None)
+            if command in ("/settings", "/setstart", "/joinmessage"):
+                settings_panels[user_id] = fresh
+            elif is_global_admin(user_id):
+                page_messages[user_id] = {fresh}
+            if command in ("/broadcast", "/pbroadcast"):
+                broadcast_pending.add(user_id)
+                broadcast_modes[user_id] = command == "/pbroadcast"
+                broadcast_prompts[user_id] = fresh
+                timer = threading.Timer(30, _broadcast_wait_expired, args=(user_id, fresh))
+                timer.daemon = True
+                broadcast_timers[user_id] = timer
+                timer.start()
+            if mongo_ready:
+                try:
+                    prior = mongo_db.ui_replies.find_one_and_update(
+                        {"_id": user_id}, {"$set": {"reply": fresh}}, upsert=True
+                    ) or {}
+                    if prior.get("reply"):
+                        old.add(prior["reply"])
+                except Exception:
+                    log.warning("Unable to save the latest reply ID")
+            _delete(user_id, [message["message_id"], previous, *sorted(old - {fresh})])
+        return
+    if not is_global_admin(user_id):
+        return
+    with ui_lock:
+        if user_id in broadcast_pending:
+            if not broadcasts or not mongo_ready:
+                send_text(user_id, "The database is temporarily unavailable. Try again later.")
+                return
+            recipients = get_registered_user_ids()
+            if not recipients:
+                send_text(user_id, "No registered users are available for this broadcast.")
+                return
+            created = broadcasts.create(user_id, message, recipients, broadcast_modes[user_id])
+            _leave_page(user_id)
+            if not created:
+                send_text(user_id, "A broadcast is already active or needs review. Use /cancel to stop it.")
+                return
+            try:
+                result = send_text(user_id, "✨ Broadcast started. Use /cancel to stop delivery or /stats to check progress.")
+                if _sent(result):
+                    broadcasts.progress(user_id, message["message_id"], _sent(result))
+            finally:
+                broadcasts.start(user_id)
+            return
 
     setup = start_setup_pending.get(user_id)
     if setup:
@@ -1692,7 +1424,7 @@ def handle_admin_message(message):
                 _delete_user_input(message)
                 _clear_start_setup(user_id)
                 _edit_start_panel(setup["chat_id"], setup["message_id"], "caption")
-                send_text(chat_id, "<i>✨ Successfully Updated New Start Message Caption.</i>", parse_mode="HTML")
+                send_text(chat_id, "<i>✨ Welcome caption updated.</i>", parse_mode="HTML")
             else:
                 _delete_user_input(message)
                 _edit_start_setup_prompt(setup, "<i>Could not save the caption. Please try again.</i>" + _start_prompt_text("caption"))
@@ -1711,12 +1443,12 @@ def handle_admin_message(message):
                 return
             if not _message_metadata_precheck(message):
                 _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>Media must be 10 MiB or smaller. Please try again.</i>")
+                _edit_start_setup_prompt(setup, "<i>Choose a welcome image or GIF no larger than 10 MiB and send it again.</i>")
                 return
             metadata = _message_metadata(message)
             if not metadata or metadata.get("content_type") == "text":
                 _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>Could not save this media. Please try another file.</i>")
+                _edit_start_setup_prompt(setup, "<i>Could not save this welcome media. Please try another image or GIF.</i>")
                 return
             metadata["caption"] = None
             metadata["caption_entities"] = None
@@ -1726,11 +1458,11 @@ def handle_admin_message(message):
                 _delete_user_input(message)
                 _clear_start_setup(user_id)
                 _edit_start_panel(setup["chat_id"], setup["message_id"], "media")
-                send_text(chat_id, "<i>✨ Start Message media added successfully.</i>", parse_mode="HTML")
+                send_text(chat_id, "<i>✨ Welcome media added.</i>", parse_mode="HTML")
             else:
                 _remove_gridfs_media(metadata)
                 _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>Could not save the media. Please try again.</i>")
+                _edit_start_setup_prompt(setup, "<i>Could not save the welcome media. Please send the image or GIF again.</i>")
             return
         if kind == "button" and setup.get("step") == "text":
             value = str(message.get("text") or "").strip()
@@ -1757,43 +1489,17 @@ def handle_admin_message(message):
                 _delete_user_input(message)
                 _clear_start_setup(user_id)
                 _edit_start_panel(setup["chat_id"], setup["message_id"], "buttons")
-                send_text(chat_id, f"<i>✨ Start Message Button {slot} added successfully.</i>", parse_mode="HTML")
+                send_text(chat_id, f"<i>✨ Welcome button {slot} added.</i>", parse_mode="HTML")
             else:
                 _delete_user_input(message)
                 _edit_start_setup_prompt(setup, "<i>Could not save the button URL. Please try again.</i>" +
                                          _start_prompt_text("button", slot, "url"))
             return
 
-    with startmessage_lock:
-        start_pending = user_id in startmessage_pending
-    if start_pending:
-        if not mongo_ready:
-            send_text(chat_id, "The database is temporarily unavailable. Please try again later.")
-            _delete_user_input(message)
-            return
-        if not any(message.get(k) is not None for k in ("text", "photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker")):
-            send_text(chat_id, "Please send a text or supported media message. Inline buttons and Telegram formatting will be saved.")
-            _delete_user_input(message)
-            return
-        metadata = _message_metadata(message)
-        if message.get("caption") is not None and not metadata:
-            send_text(chat_id, "❌ Media save failed. Ensure the file is 10 MiB or smaller, then try again.")
-            _delete_user_input(message)
-            return
-        if metadata and _replace_settings_document("start_message", metadata):
-            with startmessage_lock:
-                startmessage_pending.discard(user_id)
-            _delete_user_input(message)
-            send_text(chat_id, "✅ Custom /start message saved.")
-        else:
-            _delete_user_input(message)
-            send_text(chat_id, "❌ Could not save the /start message.")
-        return
     with joinmessage_lock:
         pending = user_id in joinmessage_pending
     if not pending:
         return
-    send_chat_action(chat_id, _action_for_message(message))
     if not mongo_ready:
         send_text(chat_id, "The database is temporarily unavailable. Please try again later.")
         return
@@ -1801,8 +1507,8 @@ def handle_admin_message(message):
         send_text(chat_id, "❌ Media save failed. Ensure the file is 10 MiB or smaller, then try again.")
         return
     saved = save_join_message_from_admin(message)
-    _delete_user_input(message)
     if saved:
+        _delete_user_input(message)
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
         _clear_settings_prompt(user_id, chat_id=chat_id)
@@ -1811,19 +1517,6 @@ def handle_admin_message(message):
         send_text(chat_id, "<i>✨ Join message saved successfully.</i>", parse_mode="HTML")
     else:
         send_text(chat_id, "<i>Could not save the join message. Please try again.</i>", parse_mode="HTML")
-
-
-def _personalize_join_template(template, user, chat):
-    import html
-    first = str(user.get("first_name") or "").strip()
-    last = str(user.get("last_name") or "").strip()
-    full_name = " ".join(part for part in (first, last) if part).strip() or "User"
-    user_id = int(user.get("id") or 0)
-    mention = f'<a href="tg://user?id={user_id}">{html.escape(full_name)}</a>' if user_id else html.escape(full_name)
-    chat_name = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "Unknown")
-    text = str(template or "")
-    text = text.replace("{mention}", mention).replace("{chat}", html.escape(chat_name))
-    return text
 
 
 def _send_personalized_join_message(saved, user, chat, user_chat_id):
@@ -1927,6 +1620,13 @@ def handle_callback_query(callback):
     message = callback.get("message") or {}
     chat_id = int((message.get("chat") or {}).get("id") or 0)
     message_id = int(message.get("message_id") or 0)
+    if not user_id or chat_id != user_id or not message_id:
+        return
+    if data.startswith("joincfg:"):
+        data = {"open": "settings:join", "set": "settings:join_set", "preview": "settings:join_preview",
+                "remove": "settings:join_remove"}.get(data.split(":")[1], "")
+    nested = data.startswith("nested:")
+    data = data.removeprefix("nested:")
     if (data not in {"about:open", "startcfg:caption_show", "startcfg:caption_default",
                       "startcfg:media_remove", "startcfg:about_toggle"}
             and not data.startswith("startcfg:button:")):
@@ -1944,72 +1644,66 @@ def handle_callback_query(callback):
         if not result or not result.get("ok"):
             log.warning("Could not edit Start/About message in place: %s", (result or {}).get("description", "Unknown Telegram API error"))
         return
-    if not is_global_admin(user_id):
+    if not is_global_admin(user_id) or not data.startswith(("settings:", "startcfg:")):
         return
 
+    if settings_panels.get(user_id, message_id) != message_id:
+        return
+    if user_id in page_messages and user_id not in settings_panels:
+        return
+    settings_panels[user_id] = message_id
+    if nested or data in ("settings:join", "settings:start"):
+        nested_panels.add(user_id)
+    elif data.startswith("startcfg:") or data == "settings:main":
+        nested_panels.discard(user_id)
+    elif data.startswith("settings:join_"):
+        rows = (message.get("reply_markup") or {}).get("inline_keyboard", [])
+        if any(b.get("callback_data") == "settings:main" for row in rows for b in row):
+            nested_panels.add(user_id)
     if data.startswith("settings:"):
         action = data.split(":", 1)[1]
-        if action == "main":
-            _clear_settings_prompt(user_id, chat_id=chat_id)
-            _show_settings_panel(chat_id, user_id, "main")
-        elif action == "join":
-            join_back_to_settings.add(user_id)
-            _clear_settings_prompt(user_id, chat_id=chat_id)
-            _show_settings_panel(chat_id, user_id, "join")
-        elif action == "start":
-            start_back_to_settings.add(user_id)
-            join_back_to_settings.discard(user_id)
-            _clear_settings_prompt(user_id, chat_id=chat_id)
-            _migrate_legacy_start_settings()
-            previous_panel = start_settings_panels.get(user_id) or settings_panels.get(user_id)
-            if previous_panel:
-                result = _edit_start_panel(chat_id, previous_panel, "main")
-                err = str((result or {}).get("description") or "").lower()
-                if result and (result.get("ok") or "message is not modified" in err):
-                    tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
-                    return
-            sent = send_text(chat_id, _start_panel_text("main"), parse_mode="HTML",
-                reply_markup=_start_settings_keyboard("main"), disable_web_page_preview=True)
-            payload = (sent or {}).get("result") or {}
-            if sent and sent.get("ok") and payload.get("message_id"):
-                start_settings_panels[user_id] = int(payload["message_id"])
-                settings_panels[user_id] = int(payload["message_id"])
+        if action in ("main", "join", "start"):
+            if action == "start":
+                _migrate_legacy_start_settings()
+                result = _edit_start_panel(chat_id, message_id)
+            else:
+                result = _show_settings_panel(chat_id, user_id, action)
+            if result.get("ok") or "not modified" in result.get("description", "").lower():
+                _leave_page(user_id)
         elif action == "join_set":
             _clear_settings_prompt(user_id, chat_id=chat_id)
-            with startmessage_lock:
-                startmessage_pending.discard(user_id)
-            with joinmessage_lock:
-                joinmessage_pending.add(user_id)
             prompt = send_text(chat_id,
                 "<i>Send the text or media post to deliver after a successful approval. Formatting, media and inline buttons are preserved. Variables: <code>{mention}</code>, <code>{chat}</code>, <code>{bot_mention}</code>. Send /cancel to stop.</i>",
                 parse_mode="HTML")
             prompt_data = (prompt or {}).get("result") or {}
             if prompt and prompt.get("ok") and prompt_data.get("message_id"):
+                joinmessage_pending.add(user_id)
                 settings_prompts[user_id] = int(prompt_data["message_id"])
         elif action == "join_preview":
             saved = get_join_message()
             if saved:
-                result = _copy_saved_message(saved, chat_id, user)
+                result = _remember(user_id, _copy_saved_message(saved, chat_id, user))
                 if not result or not result.get("ok"):
                     send_text(chat_id, "<i>Could not preview the saved Join Message.</i>", parse_mode="HTML")
             else:
                 send_text(chat_id, "<i>No Join Message is currently saved.</i>", parse_mode="HTML")
         elif action == "join_remove":
-            with joinmessage_lock:
-                joinmessage_pending.discard(user_id)
+            _clear_settings_prompt(user_id)
             if clear_join_message():
                 _show_settings_panel(chat_id, user_id, "join")
                 send_text(chat_id, "<i>✨ Saved Join Message removed.</i>", parse_mode="HTML")
             else:
                 send_text(chat_id, "<i>Could not remove the Join Message. Check the database connection.</i>", parse_mode="HTML")
-        tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
         return
 
     if data.startswith("startcfg:"):
         action = data.split(":", 1)[1]
+        if action in ("caption_edit", "media_edit") or action.startswith("button:"):
+            _leave_page(user_id)
         if action in ("main", "caption", "media", "buttons"):
-            _clear_start_setup(user_id)
-            _edit_start_panel(chat_id, message_id, action)
+            result = _edit_start_panel(chat_id, message_id, action)
+            if result.get("ok") or "not modified" in result.get("description", "").lower():
+                _leave_page(user_id)
         elif action == "about_toggle":
             enabled = not _about_enabled()
             if _db_set("about_enabled", {"enabled": enabled}):
@@ -2047,7 +1741,7 @@ def handle_callback_query(callback):
                     _invalidate_start_settings_cache()
                     _edit_start_panel(chat_id, message_id, "caption")
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
-                        "text": "✨ Successfully Restored to default.", "show_alert": True})
+                        "text": "✨ Default caption restored.", "show_alert": True})
                 except Exception:
                     log.exception("Could not restore the default Start caption")
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
@@ -2067,7 +1761,7 @@ def handle_callback_query(callback):
                     _remove_gridfs_media(old_media)
                     _clear_start_setup(user_id)
                     _edit_start_panel(chat_id, message_id, "media")
-                    send_text(chat_id, "<i>✨ Successfully removed your bot start poster.</i>", parse_mode="HTML")
+                    send_text(chat_id, "<i>✨ Welcome media removed.</i>", parse_mode="HTML")
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
                 except Exception:
                     log.exception("Could not remove custom Start media")
@@ -2077,7 +1771,8 @@ def handle_callback_query(callback):
                 tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
                     "text": "Could not remove the media. Database unavailable.", "show_alert": True})
         elif action.startswith("button:"):
-            slot = int(action.split(":", 1)[1])
+            raw_slot = action.split(":", 1)[1]
+            slot = int(raw_slot) if raw_slot in ("1", "2", "3", "4") else 0
             if not 1 <= slot <= 4:
                 tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
                     "text": "Invalid button slot.", "show_alert": True})
@@ -2106,65 +1801,13 @@ def handle_callback_query(callback):
                 tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
         return
 
-    if data.startswith("joincfg:"):
-        action = data.split(":", 1)[1]
-        if action == "open":
-            tg("sendMessage", {
-                "chat_id": chat_id,
-                "text": "<b>JOIN MESSAGE SETTINGS</b>\n\nSet, preview, or remove the post sent after successful join-request approval.",
-                "parse_mode": "HTML",
-                "reply_markup": _join_settings_keyboard(),
-            })
-        elif action == "set":
-            with startmessage_lock:
-                startmessage_pending.discard(user_id)
-            broadcast_pending.discard(user_id)
-            with joinmessage_lock:
-                joinmessage_pending.add(user_id)
-            tg("sendMessage", {
-                "chat_id": chat_id,
-                "text": "Send the text or media post to deliver after a successful approval. Formatting, media, and inline buttons are preserved.\n\nVariables: <code>{mention}</code>, <code>{chat}</code>, <code>{bot_mention}</code>.\n\nSend /cancel to stop.",
-                "parse_mode": "HTML",
-            })
-        elif action == "preview":
-            saved = get_join_message()
-            if saved:
-                result = _copy_saved_message(saved, chat_id, user)
-                if not result or not result.get("ok"):
-                    send_text(chat_id, "Could not preview the saved Join Message.")
-            else:
-                send_text(chat_id, "No Join Message is currently saved.")
-        elif action == "remove":
-            with joinmessage_lock:
-                joinmessage_pending.discard(user_id)
-            with startmessage_lock:
-                startmessage_pending.discard(user_id)
-            broadcast_pending.discard(user_id)
-            if clear_join_message():
-                tg("editMessageText", {
-                    "chat_id": chat_id, "message_id": message_id,
-                    "text": "Saved Join Message removed.",
-                    "reply_markup": _join_settings_keyboard(),
-                })
-            else:
-                send_text(chat_id, "Could not remove the Join Message. Check the MongoDB connection.")
-        return
-
-
 def process_update(update):
     if update.get("callback_query") is not None:
         handle_callback_query(update["callback_query"])
     elif update.get("chat_join_request") is not None:
         handle_join_request(update)
     elif update.get("message"):
-        message = update["message"]
-        chat = message.get("chat") or {}
-        user = message.get("from") or {}
-        user_id = int(user.get("id") or 0)
-        chat_id = int(chat.get("id") or 0)
-        text = str(message.get("text") or "").strip()
-        command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
-        handle_admin_message(message)
+        handle_admin_message(update["message"])
 
 
 def _process_update_safely(update):
@@ -2205,7 +1848,7 @@ def poll_loop():
                 else:
                     time.sleep(3)
                 continue
-            poller_state["last_success"] = datetime.utcnow().isoformat() + "Z"
+            poller_state["last_success"] = datetime.now(timezone.utc).replace(tzinfo=None).isoformat() + "Z"
             poller_state["last_error"] = None
             # Preserve Telegram update order and acknowledge only after handling.
             for update in result.get("result") or []:
@@ -2220,15 +1863,22 @@ def poll_loop():
 @app.get("/")
 @app.get("/health")
 def health():
-    saved = get_join_message()
+    connected = False
+    saved = None
+    if mongo_ready:
+        try:
+            saved = mongo_db.settings.find_one({"_id": "join_message", "enabled": True}, {"_id": 1})
+            connected = True
+        except Exception:
+            log.warning("Database unavailable during health check")
     return jsonify({
-        "ok": bool(BOT_TOKEN and mongo_ready),
+        "ok": bool(BOT_TOKEN and connected),
         "system": "JoinBot",
         "public_mode": True,
         "auto_approval": True,
         "joinmessage_configured": bool(saved),
         "database_required": True,
-        "database_connected": mongo_ready,
+        "database_connected": connected,
         "polling_mode": "single Render service",
         "polling_active": bool(poller_state["alive"]),
         "last_poll_success": poller_state["last_success"],
@@ -2241,7 +1891,7 @@ def health():
 def configure_bot_commands():
     """Publish the public menu and the priority-ordered owner menu."""
     public_commands = [
-        {"command": "start", "description": "Start the Adventure ✨"},
+        {"command": "start", "description": "Hᴇʟʟᴏ Wᴏʀʟᴅ ✨"},
     ]
     admin_commands = public_commands + [
         {"command": "settings", "description": "Open bot settings"},
@@ -2252,7 +1902,7 @@ def configure_bot_commands():
         {"command": "broadcast", "description": "Broadcast a message to users"},
         {"command": "pbroadcast", "description": "Broadcast and pin a message in user chats"},
         {"command": "stats", "description": "View bot statistics"},
-        {"command": "cancel", "description": "Cancel the current setup"},
+        {"command": "cancel", "description": "Cancel setup or broadcast"},
         {"command": "commands", "description": "Open the owner command panel"},
     ]
 
@@ -2261,7 +1911,20 @@ def configure_bot_commands():
     if not result.get("ok"):
         log.warning("Could not set public Telegram commands: %s", result.get("description"))
 
-    for admin_id in ADMIN_IDS:
+    if mongo_ready:
+        try:
+            previous = mongo_db.settings.find_one_and_update(
+                {"_id": "owner_menus"},
+                {"$addToSet": {"ids": {"$each": sorted(ADMIN_IDS)}}}, upsert=True
+            ) or {}
+            for former in set(previous.get("ids", [])) - ADMIN_IDS:
+                removed = tg("deleteMyCommands", {"scope": {"type": "chat", "chat_id": former}})
+                if removed.get("ok"):
+                    mongo_db.settings.update_one({"_id": "owner_menus"}, {"$pull": {"ids": former}})
+        except Exception:
+            log.exception("Unable to reconcile previous owner menus")
+
+    for admin_id in sorted(ADMIN_IDS):
         result = tg("setMyCommands", {
             "commands": admin_commands,
             "scope": {"type": "chat", "chat_id": admin_id},
