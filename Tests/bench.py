@@ -165,7 +165,6 @@ if __name__ == "__main__":
             while any(t.name.startswith("join-followup") for t in threading.enumerate()):
                 time.sleep(0.001)
         report(kind)
-    bot.default_photo = None
     for case, method, num in (
         ("cold", lambda: bot._send_saved_start(20, {"id": 20}), 1),
         ("start", lambda: bot._send_saved_start(20, {"id": 20}), 300),

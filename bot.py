@@ -7,7 +7,6 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from functools import lru_cache
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -108,7 +107,6 @@ joins = None
 joining = threading.local()
 lease_id = uuid4().hex
 config_lock = threading.RLock()
-asset_lock = threading.Lock()
 panel_tokens = {}
 config_revision = 0
 join_cache = (0, None)
@@ -1154,51 +1152,6 @@ def _edit_start_message_back(message, user):
     return tg("editMessageCaption", payload)
 
 
-default_photo = None
-
-
-@lru_cache(maxsize=1)
-def _asset_key(path):
-    with open(path, "rb") as source:
-        digest = hashlib.file_digest(source, "sha256").hexdigest()
-    return f"default_photo:{BOT_TOKEN.partition(':')[0]}:{digest}"
-
-
-def _default_send(path, payload):
-    global default_photo
-    while True:
-        current = default_photo
-        if current:
-            result = tg("sendPhoto", dict(payload, photo=current))
-            if not _invalid_file(result):
-                return result
-        with asset_lock:
-            if default_photo != current:
-                continue
-            key = _asset_key(path)
-            if not current and mongo_ready:
-                cached = mongo_db.settings.find_one({"_id":key}, {"file_id":1})
-                if cached and cached.get("file_id"):
-                    default_photo = cached["file_id"]
-                    continue
-            data = {k: json.dumps(v, ensure_ascii=False) if isinstance(v,(dict,list)) else v
-                    for k,v in payload.items()}
-            with open(path, "rb") as source:
-                raw = source.read()
-            png = raw.startswith(b"\x89PNG")
-            photo = ("default_start.png" if png else "default_start.jpg", raw, "image/png" if png else "image/jpeg")
-            result = retry(_once, "sendPhoto", data, 25, {"photo":photo}, stop=stop, cancel=getattr(joining,"cancel",None))
-            photos = (result.get("result") or {}).get("photo") or []
-            if result.get("ok") and photos:
-                default_photo = photos[-1]["file_id"]
-                if mongo_ready:
-                    try:
-                        mongo_db.settings.update_one({"_id":key},{"$set":{"file_id":default_photo}},upsert=True)
-                    except PyMongoError:
-                        log.warning("Default file reference cached locally only")
-            return result
-
-
 def _send_saved_start(chat_id, user):
     """Send the active caption/media configuration and the four fixed URL button slots."""
     with config_lock:
@@ -1222,16 +1175,6 @@ def _send_saved_start(chat_id, user):
                                      override_parse_mode=parse_mode)
         return result
 
-    image_path = os.path.join(os.path.dirname(__file__), "assets", "default_start.jpg")
-    if os.path.isfile(image_path):
-        payload = {"chat_id": chat_id, "caption": caption, "reply_markup": keyboard}
-        if parse_mode:
-            payload["parse_mode"] = parse_mode
-        elif entities:
-            payload["caption_entities"] = entities
-        result = _default_send(image_path, payload)
-        if result.get("ok") or result.get("unknown") or result.get("error_code") != 400:
-            return result
     if parse_mode:
         return tg("sendMessage", dict(chat_id=chat_id, text=caption, parse_mode="HTML", disable_web_page_preview=True, reply_markup=keyboard))
     return tg("sendMessage", {"chat_id": int(chat_id), "text": caption, "entities": entities or [],
@@ -1944,6 +1887,8 @@ def _resume_wait(row):
         if attachment["media_id"] is not None:
             reader = media_bucket.open_download_stream(ObjectId(attachment["media_id"]))
         else:
+            # Pre-cleanup bundled-photo receipts can resume only with the exact
+            # original bytes restored locally by an operator. Never substitute media.
             reader = open(os.path.join(os.path.dirname(__file__), "assets", "default_start.jpg"), "rb")
         try:
             data = reader.read(MAX_MEDIA_BYTES + 1)

@@ -150,7 +150,6 @@ class Local(unittest.TestCase):
             media_bucket=GridFSBucket(self.db),
             broadcasts=Broadcasts(self.db.broadcasts, self.send, {11, 22}),
             _once=self.send,
-            default_photo=None,
             legacy_start_migration_checked=False,
             stop=self.stop,
             _bot_mention=lambda: "JoinBot",
@@ -291,14 +290,19 @@ class Local(unittest.TestCase):
         self.assertEqual(self.db.stats.find_one()["starts"], 1)
         self.assertEqual(bot.registry.count(), 1)
 
-    def test_asset_reuse(self):
+    def test_default_text_and_configured_media_reuse(self):
+        bot.handle_admin_message(message("/start", 33))
+        self.assertEqual(self.calls[0][0], "sendMessage")
+        self.assertFalse(any(k == "sendPhoto" for k, _ in self.calls))
+        self.db.settings.insert_one(dict(
+            _id="start_media", content_type="photo", telegram_file_id="owner-photo"
+        ))
+        bot._invalidate_start_settings_cache()
+        self.calls.clear()
         for _ in range(2):
-            bot.default_photo = None
-            bot.handle_admin_message(message("/start", 33))
-        self.assertEqual(self.calls[2][1]["photo"], "cached")
-        self.responses = [{"ok": False, "error_code": 400, "description": "wrong file identifier"}]
-        bot._send_saved_start(33, {"id": 33})
-        self.assertEqual([k for k, _ in self.calls].count("sendPhoto"), 4)
+            bot._send_saved_start(33, {"id": 33})
+        photos = [payload["photo"] for method, payload in self.calls if method == "sendPhoto"]
+        self.assertEqual(photos, ["owner-photo", "owner-photo"])
 
     def test_stale_and_repeated(self):
         bot.handle_admin_message(message("/setstart"))

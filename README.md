@@ -83,17 +83,11 @@ Keep the source message available until delivery finishes. The `broadcasts` coll
 
 Recipient IDs for new jobs live in broadcast_pages in pages of 1,024. Existing inline recipient lists remain readable. Pin, copy and completion notification have separate recovery points. A review entry calls for manual inspection of the destination and source. Do not replay it automatically.
 
-## Default /start image
+## Start media
 
-The built-in Start image is loaded from `assets/default_start.jpg` when no custom media is saved.
+No image is bundled in this repository. Without configured media, /start sends the normal welcome text and buttons. Use /setstart to save your own photo or GIF in the bot; existing stored media and Telegram file references are preserved. /default resets the settings to the text-only default.
 
-To change it:
-1. Prepare the new image as PNG or JPEG. The bundled image is PNG with a legacy .jpg filename.
-2. Replace `assets/default_start.jpg` with your image, keeping the exact filename and folder path.
-3. Confirm deployment authorization before publishing to `main`.
-4. Render will auto-deploy the new commit; after deployment, send `/start` to test it.
-
-The root-level `default_start.jpg` is not used by the current /start handler. The active image path is `assets/default_start.jpg`. You can also use `/setstart` to save a custom Telegram text or media welcome message without editing the repository.
+Old pending bundled-photo uploads require the exact original bytes to be restored locally from the pre-cleanup commit before recovery. An unavailable original is marked for review, never replaced silently.
 
 ## Operations and recovery
 
@@ -101,7 +95,7 @@ The bot approves first. A Join Message is attempted only after Telegram confirms
 
 The only normal periodic outbound work is the 25-second getUpdates long poll, MongoDB driver monitoring and a poller ownership renewal every 45 seconds. The 90-second lease in runtime prevents concurrent pollers that share the same database. Use a dedicated database per bot. On a 409 conflict or lease loss, check for another instance before restarting. Readiness requires an active poller, a recent successful poll or a known wait, and a writable server in the local driver topology. /health returns 503 while starting or unhealthy without querying MongoDB. Render Free can sleep after 15 minutes without inbound traffic. Outbound long polling cannot guarantee continuous service.
 
-New private /start registrations use a numeric users._id and registered=true. The original CSV and older user rows stay in place. Startup reads legacy members into a compact sorted array. Never run two versions against one database. Existing settings, statistics and GridFS content stay in their existing collections. Legacy Start fields can be split on opening Start settings, with the old record marked split. The bundled photo reference is keyed by bot ID and SHA-256 of the asset.
+New private /start registrations use a numeric users._id and registered=true. The original CSV and older user rows stay in place. Startup reads legacy members into a compact sorted array. Never run two versions against one database. Existing settings, statistics and GridFS content stay in their existing collections. Legacy Start fields can be split on opening Start settings, with the old record marked split.
 
 The poller checkpoints joins in `join_updates` and accepted private updates in `receipts` before advancing the offset. Indexed receipt queues run up to four owner and four public handlers independently of approvals. Each destination has one active handler per lane. Owner cancellation interrupts setup waits and closes the broadcast in storage before waiting to send a reply. The queue reads MongoDB on arrival, completion and recovery. There is no idle scan.
 
