@@ -395,7 +395,8 @@ class Local(unittest.TestCase):
         bot.drain()
         self.assertEqual(self.db.stats.find_one()["starts"], 1)
         self.assertEqual(self.db.receipts.find_one()["state"], "done")
-        self.assertEqual([m for m, p in self.calls].count("sendPhoto"), 1)
+        self.assertEqual([m for m, p in self.calls].count("sendMessage"), 1)
+        self.assertEqual([m for m, p in self.calls].count("sendPhoto"), 0)
 
     def test_owner_input_during_load(self):
         q = self.start()
