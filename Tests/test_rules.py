@@ -78,7 +78,6 @@ class Screens(unittest.TestCase):
                 {
                     "start",
                     "setstart",
-                    "default",
                     "joinmessage",
                     "empty",
                     "broadcast",

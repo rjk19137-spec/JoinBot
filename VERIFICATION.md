@@ -41,13 +41,12 @@ VERIFIED means the named local check or source property passed. PARTIALLY VERIFI
 
 ### Command coverage
 
-All eleven commands passed all_commands. The private owner boundary and send-before-cleanup behavior are tested separately. This is PARTIALLY VERIFIED end to end for each command. Tests do not cover every failure at every instruction.
+All ten commands passed all_commands. The private owner boundary and send-before-cleanup behavior are tested separately. This is PARTIALLY VERIFIED end to end for each command. Tests do not cover every failure at every instruction.
 
 | Command | Additional local evidence |
 |---|---|
 | /start | duplicate_start, asset_reuse, about_back, registry |
 | /setstart | scoped_resets, concurrent_slots, stale_and_repeated, prompt_separation_and_back |
-| /default | scoped_resets, unauthorized |
 | /joinmessage | save_failure_retains_inputs, replaced_join_prompt_remains_tracked |
 | /empty | scoped_resets and storage paths |
 | /broadcast | broadcast_checkpoint_loss, race, uncertain |

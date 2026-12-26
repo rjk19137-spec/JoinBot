@@ -1209,7 +1209,6 @@ def _send_owner_commands_panel(chat_id, user_id):
         "<b>/start</b> — Show the welcome message\n"
         "<b>/settings</b> — Open bot settings\n"
         "<b>/setstart</b> — Configure the Start message\n"
-        "<b>/default</b> — Restore built-in Start defaults\n"
         "<b>/joinmessage</b> — Configure the approval message\n"
         "<b>/empty</b> — Remove the saved approval message\n"
         "<b>/broadcast</b> — Copy a message to registered users\n"
@@ -1326,16 +1325,6 @@ def _command(uid, user, command):
         _migrate_legacy_start_settings()
         return send_text(uid, _start_panel_text(), parse_mode="HTML",
                          reply_markup=_start_settings_keyboard(), disable_web_page_preview=True)
-    if command == "/default":
-        if not mongo_ready:
-            return send_text(uid, "The database is temporarily unavailable. Please try again later.")
-        try:
-            mongo_db.settings.delete_many({"_id": {"$in": ["start_message", "start_caption", "start_media", "start_buttons"]}})
-            _invalidate_start_settings_cache()
-        except Exception:
-            log.error("Could not restore default /start message")
-            return send_text(uid, "Could not restore the default welcome message.")
-        return send_text(uid, "✨ The default welcome message has been restored.")
     if command == "/stats":
         if not mongo_ready or registry is None:
             return send_text(uid, "Statistics are temporarily unavailable. Please try again.")
@@ -1803,7 +1792,6 @@ def _actor(update):
 _commands = {
     "start",
     "setstart",
-    "default",
     "joinmessage",
     "empty",
     "broadcast",
@@ -2255,7 +2243,6 @@ def configure_bot_commands():
     admin_commands = public_commands + [
         {"command": "settings", "description": "Open bot settings"},
         {"command": "setstart", "description": "Configure the Start message"},
-        {"command": "default", "description": "Restore the default Start message"},
         {"command": "joinmessage", "description": "Configure the Join Message"},
         {"command": "empty", "description": "Remove the Join Message"},
         {"command": "broadcast", "description": "Broadcast a message to users"},

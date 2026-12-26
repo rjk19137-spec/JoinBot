@@ -23,7 +23,7 @@ with patch.dict(os.environ, {"OWNER_IDS": "11,22", "BOT_TOKEN": "", "MONGODB_URI
 REAL_ONCE = bot._once
 DURATIONS = (1, 10, 60, 300, 3600, 86400)
 COMMANDS = (
-    "start setstart default joinmessage empty broadcast pbroadcast stats cancel commands settings".split()
+    "start setstart joinmessage empty broadcast pbroadcast stats cancel commands settings".split()
 )
 
 
@@ -331,9 +331,12 @@ class Local(unittest.TestCase):
         self.assertIsNone(bot.get_join_message())
         self.assertEqual(bot._start_caption_record()["text"], "Hi")
         self.assertTrue(bot.save_join_message_from_admin({"text": "B"}))
+        self.calls.clear()
         bot.handle_admin_message(message("/default"))
+        self.assertEqual(self.calls, [])
+        self.assertNotIn("default", bot._commands)
         self.assertEqual(bot.get_join_message()["text"], "B")
-        self.assertIsNone(bot._start_caption_record())
+        self.assertEqual(bot._start_caption_record()["text"], "Hi")
 
     def test_legacy(self):
         media = bot.media_bucket.upload_from_stream("a.png", b"original")
@@ -343,7 +346,8 @@ class Local(unittest.TestCase):
         bot._migrate_legacy_start_settings()
         bot._send_saved_start(11, {"id": 11})
         self.assertEqual(bot._start_media_record()["telegram_file_id"], "cached")
-        bot.handle_admin_message(message("/default"))
+        bot.handle_admin_message(message("/default@ExampleBot"))
+        self.assertEqual(bot._start_media_record()["telegram_file_id"], "cached")
         self.assertEqual(bot.media_bucket.open_download_stream(media).read(), b"original")
 
     def test_pin_cancel_and_pages(self):

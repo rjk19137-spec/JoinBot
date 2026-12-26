@@ -38,15 +38,14 @@ For a matched baseline, put bench.py outside both checkouts and set PYTHONPATH t
 **Owner commands**
 1. `/start`: Hᴇʟʟᴏ Wᴏʀʟᴅ ✨.
 2. `/setstart`: opens the editable Start settings panel.
-3. `/default`: restores all built-in Start values and removes manually saved Start caption, media, and button settings.
-4. `/joinmessage`: opens Join Message settings to set, preview, or remove the post sent after successful join-request approval.
-5. `/empty`: removes the saved Join Message only; it does not clear the Start post.
-6. `/broadcast`: copies the next message to all registered users, preserving Telegram formatting, media, GIFs, and inline buttons. Broadcast content is not stored.
-7. `/stats`: shows live counters, registered users, and service uptime.
-8. `/cancel`: cancels setup or stops the active broadcast.
-9. `/commands`: opens or refreshes the owner command panel.
-10. `/settings`: opens the welcome and join message settings.
-11. `/pbroadcast`: broadcasts and pins the copied message in each chat.
+3. `/joinmessage`: opens Join Message settings to set, preview, or remove the post sent after successful join-request approval.
+4. `/empty`: removes the saved Join Message only; it does not clear the Start post.
+5. `/broadcast`: copies the next message to all registered users, preserving Telegram formatting, media, GIFs, and inline buttons. Broadcast content is not stored.
+6. `/stats`: shows live counters, registered users, and service uptime.
+7. `/cancel`: cancels setup or stops the active broadcast.
+8. `/commands`: opens or refreshes the owner command panel.
+9. `/settings`: opens the welcome and join message settings.
+10. `/pbroadcast`: broadcasts and pins the copied message in each chat.
 
 
 ## Message variables
@@ -85,7 +84,7 @@ Recipient IDs for new jobs live in broadcast_pages in pages of 1,024. Existing i
 
 ## Start media
 
-No image is bundled in this repository. Without configured media, /start sends the normal welcome text and buttons. Use /setstart to save your own photo or GIF in the bot; existing stored media and Telegram file references are preserved. /default resets the settings to the text-only default.
+No image is bundled in this repository. Without configured media, /start sends the normal welcome text and buttons. Use /setstart to save your own photo or GIF in the bot; existing stored media and Telegram file references are preserved.
 
 Old pending bundled-photo uploads require the exact original bytes to be restored locally from the pre-cleanup commit before recovery. An unavailable original is marked for review, never replaced silently.
 
