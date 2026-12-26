@@ -5,6 +5,7 @@ import math
 import re
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from itertools import islice
 from uuid import uuid4
 
@@ -47,15 +48,29 @@ def request_once(http, token, method, payload, timeout, files=None):
         ]
         if limited or result.get("ok") is False:
             values.append(response.headers.get("Retry-After"))
+        waits = []
         for value in values:
             try:
                 seconds = float(value)
             except (ValueError, TypeError, OverflowError):
                 continue
             if math.isfinite(seconds) and seconds > 0:
-                return {"ok": False, "wait": seconds}
-        if limited:
-            return {"ok": False, "wait": 1}
+                waits.append(seconds)
+        if waits or limited:
+            # Telegram normally gives only a duration. Explicit global signals
+            # must apply to every method, including unrelated destinations.
+            description = str(result.get("description", "")).lower()
+            scope = str(params.get("scope", "")).lower()
+            result = {"ok": False, "wait": max(waits, default=1)}
+            if (
+                scope in ("bot", "global")
+                or params.get("global") is True
+                or re.search(r"\b(global|bot[- ]wide)\b", description)
+            ):
+                result["scope"] = "bot"
+            elif scope in ("chat", "method"):
+                result["scope"] = scope
+            return result
         if result.get("ok") is False and response.status_code < 500:
             return result
     except requests.ConnectTimeout:
@@ -77,7 +92,9 @@ def retry(send, *args, stop=None, cancel=None):
         if stop is None:
             time.sleep(result["wait"])
         else:
-            deadline = time.monotonic() + result["wait"]
+            deadline = time.monotonic() + max(
+                0, result["until"] - time.time() if "until" in result else result["wait"]
+            )
             while (delay := deadline - time.monotonic()) > 0:
                 if (cancel or stop).wait(min(delay, threading.TIMEOUT_MAX)):
                     break
@@ -156,17 +173,61 @@ class Broadcasts:
             {"$set": {"progress": mid}},
         )
 
-    def cancel(self, owner):
+    def _archive_review(self, job, stage):
+        """Keep just enough evidence when an owner closes or replaces a review."""
+        if not job:
+            return
+        minimal = {
+            k: job[k]
+            for k in (
+                "source",
+                "destination",
+                "index",
+                "copied",
+                "delivered",
+                "failed",
+                "pin_failed",
+                "pinned",
+                "flight",
+                "progress",
+            )
+            if k in job
+        }
+        self.jobs.database.broadcast_reviews.update_one(
+            {"_id": job["generation"] + ":" + stage},
+            {
+                "$setOnInsert": dict(
+                    minimal,
+                    owner=job["_id"],
+                    stage=stage,
+                    expires=datetime.now(timezone.utc) + timedelta(days=30),
+                )
+            },
+            upsert=True,
+        )
+
+    def cancel(self, owner, update_id=None):
         result = self.jobs.find_one_and_update(
             {"_id": owner, "$or": [{"state": {"$in": ["active", "review"]}}, {"notice": {"$exists": True}}]},
-            {"$set": {"state": "cancelled"}, "$unset": {"ids": "", "markup": "", "notice": ""}},
+            {
+                "$set": {"state": "cancelled", "cancel_update": update_id},
+                "$unset": {"ids": "", "markup": "", "notice": ""},
+            },
         )
         with self.lock:
             event = self.events.get(owner)
             if event:
                 event.set()
         if result:
+            if result.get("flight") or result.get("state") == "review":
+                self._archive_review(result, result["phase"])
             self.cleanup(result)
+        if not result and update_id is not None:
+            return bool(
+                self.jobs.find_one(
+                    {"_id": owner, "state": "cancelled", "cancel_update": update_id}, {"_id": 1}
+                )
+            )
         return bool(result)
 
     def cleanup(self, job):
@@ -193,6 +254,7 @@ class Broadcasts:
         return [chunk["ids"][offset]]
 
     def recover(self):
+        self.jobs.database.broadcast_reviews.create_index("expires", expireAfterSeconds=0)
         for row in self.jobs.find({"$or": [{"state": "active"}, {"notice": {"$exists": True}}]}, {"_id": 1}):
             owner = row["_id"]
             if owner in self.owners:
@@ -311,7 +373,7 @@ class Broadcasts:
             change = {"lease": 0, "due": 0, "flight": None}
             increments = {}
             if result.get("wait"):
-                change["due"] = self.clock() + result["wait"]
+                change["due"] = result.get("until", self.clock() + result["wait"])
             elif result.get("unknown") or (
                 phase == "copy" and result.get("ok") and not (result.get("result") or {}).get("message_id")
             ):
@@ -353,6 +415,7 @@ class Broadcasts:
             # An interrupted notification may already be visible.
             if self.clock() < job["notice_lease"]:
                 return job["notice_lease"]
+            self._archive_review(job, "notice")
             self.jobs.update_one(
                 dict(key, notifying=True), {"$unset": {"notice": ""}, "$set": {"report": "review"}}
             )
@@ -374,7 +437,7 @@ class Broadcasts:
             self.jobs.update_one(key, {"$set": {"notifying": False}})
             return
         if result.get("wait"):
-            due = self.clock() + result["wait"]
+            due = result.get("until", self.clock() + result["wait"])
             self.jobs.update_one(key, {"$set": {"notifying": False, "notice_due": due}})
             return due
         if (
@@ -388,5 +451,7 @@ class Broadcasts:
         ):
             self.jobs.update_one(key, {"$unset": {"progress": ""}, "$set": {"notifying": False}})
             return self.clock()
+        if result.get("unknown"):
+            self._archive_review(job, "notice")
         state = "sent" if result.get("ok") else ("review" if result.get("unknown") else "failed")
         self.jobs.update_one(key, {"$unset": {"notice": "", "notifying": ""}, "$set": {"report": state}})

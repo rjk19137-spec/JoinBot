@@ -20,6 +20,7 @@ from workers import Joins, Pool
 with patch.dict(os.environ, {"OWNER_IDS": "11,22", "BOT_TOKEN": "", "MONGODB_URI": ""}, clear=True):
     import bot
 
+REAL_ONCE = bot._once
 DURATIONS = (1, 10, 60, 300, 3600, 86400)
 COMMANDS = (
     "start setstart default joinmessage empty broadcast pbroadcast stats cancel commands settings".split()
@@ -529,3 +530,372 @@ class Local(unittest.TestCase):
         self.assertEqual((row["state"], row["index"], row["failed"]), ("active", 0, 0))
         jobs.run(11)
         self.assertEqual(self.db.broadcasts.find_one()["delivered"], 1)
+
+    def test_save_failure_retains_inputs(self):
+        for kind, target, value in (
+            ("caption", "_replace_settings_document", "new caption"),
+            ("media", "_replace_settings_document", None),
+            ("button", "_save_start_button", "https://example.org"),
+            ("join", "save_join_message_from_admin", "new welcome"),
+        ):
+            with self.subTest(kind=kind):
+                bot._forget_inputs(11)
+                bot.settings_panels[11] = 90
+                setup = dict(kind=kind, chat_id=11, message_id=90)
+                if kind == "join":
+                    bot.joinmessage_pending.add(11)
+                else:
+                    if kind == "button":
+                        setup.update(step="text", slot=1)
+                    bot.start_setup_pending[11] = setup
+                self.calls.clear()
+                if kind == "button":
+                    bot.handle_admin_message(message("Label", mid=44))
+                data = message(value, mid=45)
+                if kind == "media":
+                    data.pop("text")
+                    data["photo"] = [{"file_id": "image"}]
+                with patch.object(bot, target, return_value=False):
+                    bot.handle_admin_message(data)
+
+                def deleted():
+                    return {
+                        i
+                        for method, payload in self.calls
+                        if method.startswith("delete")
+                        for i in payload.get("message_ids", [payload.get("message_id")])
+                    }
+
+                self.assertFalse({44, 45} & deleted())
+                bot.handle_admin_message(data)
+                self.assertIn(45, deleted())
+                if kind == "button":
+                    self.assertIn(44, deleted())
+
+    def test_prompt_separation_and_back(self):
+        for kind in ("caption", "media", "button"):
+            with self.subTest(kind=kind):
+                self.calls.clear()
+                bot.settings_panels[11] = 90
+                setup = dict(kind=kind, chat_id=11, message_id=90)
+                if kind == "button":
+                    setup.update(slot=1, step="text")
+                bot._open_setup(setup)
+                if kind == "button":
+                    bot.handle_admin_message(message("Mixed Case", mid=72))
+                edits = [p for m, p in self.calls if m == "editMessageText"]
+                prompts = [p for m, p in self.calls if m == "sendMessage"]
+                self.assertEqual(len(edits), 2 if kind == "button" else 1)
+                self.assertEqual(len(edits), len(prompts))
+                for edit, prompt in zip(edits, prompts):
+                    self.assertEqual(edit["message_id"], 90)
+                    self.assertNotIn("Send the", edit["text"])
+                    self.assertTrue(prompt["text"].startswith("<i>"))
+                    self.assertNotIn("reply_markup", prompt)
+                back = edits[-1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                self.assertTrue(back.endswith("button:1" if kind == "button" else kind))
+                previous = set(bot.page_messages[11])
+                bot.handle_callback_query(
+                    {
+                        "id": "x",
+                        "data": back,
+                        "from": {"id": 11},
+                        "message": {"message_id": 90, "chat": {"id": 11}},
+                    }
+                )
+                self.assertTrue(previous.isdisjoint(bot.page_messages.get(11, set())))
+                bot._leave_page(11)
+
+    def test_failed_prompt_replacement(self):
+        bot._input_prompt(11, "<i>Original</i>")
+        old = set(bot.page_messages[11])
+        self.responses = [{"ok": False, "error_code": 403}]
+        bot._input_prompt(11, "<i>Next</i>")
+        self.assertEqual(bot.page_messages[11], old)
+        self.assertFalse(any(m.startswith("delete") for m, p in self.calls))
+
+    def test_poll_continues_during_flood(self):
+        for kind in ("callback", "input"):
+            with self.subTest(kind=kind):
+                q = self.start()
+                arrived = threading.Event()
+                approved = threading.Event()
+                cancelled = threading.Event()
+                calls = []
+
+                def fake(method, payload, *args):
+                    if method == "answerCallbackQuery" or (
+                        method == "sendMessage" and "caption" in payload["text"]
+                    ):
+                        arrived.set()
+                        return {"wait": 86400}
+                    if method == "sendMessage" and "cancelled" in payload["text"]:
+                        cancelled.set()
+                    return self.send(method, payload, *args)
+
+                def approve(*args):
+                    approved.set()
+                    return {"ok": True, "result": True}
+
+                q.send = approve
+                base = 100 if kind == "callback" else 200
+                first = {"update_id": base}
+                if kind == "callback":
+                    first["callback_query"] = {
+                        "id": "abc",
+                        "from": {"id": 11},
+                        "data": "settings:main",
+                        "message": {"chat": {"id": 11}, "message_id": 90},
+                    }
+                else:
+                    bot.start_setup_pending[11] = dict(chat_id=11, message_id=90, kind="caption")
+                    first["message"] = message(None)
+
+                def transport(method, payload, *args):
+                    if method != "getUpdates":
+                        return fake(method, payload, *args)
+                    calls.append(payload["offset"])
+                    if len(calls) == 1:
+                        return {"ok": True, "result": [first]}
+                    if len(calls) == 2:
+                        arrived.wait(2)
+                        return {
+                            "ok": True,
+                            "result": [
+                                event(base + 1),
+                                {"update_id": base + 2, "message": message("/cancel")},
+                            ],
+                        }
+                    return {"ok": False, "error_code": 409}
+
+                signal = threading.Event()
+                with patch.multiple(
+                    bot, _once=transport, joins=q, offset=0, poller_state={}, cancellations={11: signal}
+                ):
+                    poll = threading.Thread(target=bot.poll_loop, daemon=True)
+                    poll.start()
+                    try:
+                        self.assertTrue(arrived.wait(3))
+                        self.assertTrue(approved.wait(3))
+                        self.assertTrue(cancelled.wait(3))
+                        self.assertEqual(calls, [0, base + 1, base + 3])
+                    finally:
+                        signal.set()
+                        poll.join(3)
+                        bot.drain()
+
+    def test_review_minimizes_join_data(self):
+        q = self.start()
+        self.responses = [{"ok": True, "result": True}, {"unknown": True}]
+        q.accept([event(5)])
+        q.drain()
+        row = self.db.join_updates.find_one()
+        self.assertEqual(
+            (row["phase"], row["stage"], row["destination"], row["outcome"]),
+            ("review", "sending", (1 << 40) + 23, "approved"),
+        )
+        self.assertNotIn("join", row)
+        self.assertNotIn("saved", row)
+        self.assertIn("expires", row)
+
+    def test_coordinated_deadlines(self):
+        original = time.time()
+        now = [original]
+        transport = Mock(
+            side_effect=[
+                {"wait": 60},
+                {"ok": True, "result": True},
+                {"wait": 120, "scope": "bot"},
+                {"ok": True, "result": True},
+            ]
+        )
+        with (
+            patch.multiple(bot, BOT_TOKEN="local", request_once=transport, flood_until={}),
+            patch("bot.time.time", side_effect=lambda: now[0]),
+        ):
+            self.assertEqual(REAL_ONCE("sendPhoto", {"chat_id": 11}, 5)["until"], original + 60)
+            with ThreadPoolExecutor(8) as pool:
+                results = list(pool.map(lambda i: REAL_ONCE("copyMessage", {"chat_id": i}, 5), range(20)))
+            self.assertTrue(all(x["wait"] == 60 for x in results))
+            self.assertEqual(transport.call_count, 1)
+            self.assertTrue(REAL_ONCE("approveChatJoinRequest", {"chat_id": -1}, 5)["ok"])
+            bot.flood_until.clear()
+            bot._restore_limits()
+            now[0] += 59
+            self.assertEqual(REAL_ONCE("sendMessage", {"chat_id": 17}, 5)["wait"], 1)
+            now[0] += 1
+            self.assertEqual(REAL_ONCE("sendMessage", {"chat_id": 17}, 5)["wait"], 120)
+            now[0] += 119
+            bot.flood_until.clear()
+            bot._restore_limits()
+            for method in ("getUpdates", "answerCallbackQuery", "approveChatJoinRequest", "copyMessage"):
+                self.assertEqual(REAL_ONCE(method, {}, 5)["wait"], 1)
+            now[0] += 1
+            self.assertTrue(REAL_ONCE("getUpdates", {}, 5)["ok"])
+            self.assertEqual(transport.call_count, 4)
+
+    def test_receipt_replay_only_rejected_step(self):
+        key = {"_id": 572}
+        self.db.receipts.insert_one(
+            dict(
+                key,
+                state="running",
+                destination=11,
+                lane="owner",
+                operation="/commands",
+                command={"update_id": 572, "message": message("/commands")},
+            )
+        )
+        transport = Mock(side_effect=[{"wait": 300}, {"ok": True, "result": True}])
+        with patch.multiple(bot, BOT_TOKEN="local", request_once=transport, flood_until={}, _once=REAL_ONCE):
+            bot.joining.receipt = key
+            bot.joining.outcomes = [{"stage": "sendMessage", "message_id": 99, "status": "confirmed"}]
+            bot.joining.uncertain = False
+            payload = {"chat_id": 11, "message_ids": [21]}
+            try:
+                result = REAL_ONCE("deleteMessages", payload, 5)
+            finally:
+                bot.joining.receipt = None
+            row = self.db.receipts.find_one()
+            self.assertEqual(row["state"], "waiting")
+            self.assertEqual(row["due"], result["until"])
+            self.db.receipts.update_one(key, {"$set": {"due": time.time() - 1}})
+            bot.flood_until.clear()
+            bot._recover_receipts()
+            bot.drain()
+            self.assertEqual(
+                [c.args[2] for c in transport.call_args_list], ["deleteMessages", "deleteMessages"]
+            )
+            row = self.db.receipts.find_one()
+            self.assertEqual(row["state"], "done")
+            self.assertNotIn("resume", row)
+
+    def test_unknown_action_review(self):
+        transport = Mock(return_value={"unknown": True})
+        with patch.multiple(bot, BOT_TOKEN="local", _once=REAL_ONCE, request_once=transport, flood_until={}):
+            update = {"update_id": 554, "message": message("/commands")}
+            bot.dispatch_batch([update])
+            bot.drain()
+            bot._recover_receipts()
+            bot.dispatch_batch([update])
+            bot.drain()
+        row = self.db.receipts.find_one()
+        self.assertEqual(transport.call_count, 1)
+        self.assertEqual(
+            (row["state"], row["stage"], row["destination"], row["source"]), ("review", "sendMessage", 11, 21)
+        )
+        self.assertNotIn("command", row)
+        self.assertIn("expires", row)
+
+    def test_review_after_broadcast_cancel(self):
+        jobs = bot.broadcasts
+        jobs.create(11, message("private body"), [91], True)
+        self.responses = [{"ok": True, "result": {"message_id": 76}}, {"unknown": True}]
+        jobs.run(11)
+        jobs.cancel(11)
+        evidence = self.db.broadcast_reviews.find_one()
+        self.assertEqual((evidence["destination"], evidence["copied"], evidence["stage"]), (91, 76, "pin"))
+        self.assertNotIn("private body", str(evidence))
+        self.assertIn("expires", evidence)
+
+    def test_coalesced_button_submission(self):
+        bot.settings_panels[11] = 90
+        bot.start_setup_pending[11] = {
+            "chat_id": 11,
+            "message_id": 90,
+            "kind": "button",
+            "step": "text",
+            "slot": 1,
+        }
+        batch = [
+            {"update_id": 301, "message": message("MiXeD", mid=71)},
+            {"update_id": 302, "message": message("https://example.com", mid=72)},
+        ]
+        bot.dispatch_batch(batch)
+        bot.drain()
+        self.assertEqual(bot._start_button_records()[0]["text"], "MiXeD")
+        self.assertFalse(bot.start_setup_pending)
+        self.assertEqual(self.db.receipts.count_documents({"state": "done"}), 2)
+        self.assertFalse(bot.inputs)
+
+    def test_global_signal_and_wait_precedence(self):
+        http = Mock()
+        http.post.return_value.status_code = 429
+        http.post.return_value.headers = {"Retry-After": "60"}
+        http.post.return_value.json.return_value = {
+            "error_code": 429,
+            "description": "Global rate limit",
+            "parameters": {"retry_after": 300},
+        }
+        result = request_once(http, "", "sendMessage", {}, 5)
+        self.assertEqual((result["scope"], result["wait"]), ("bot", 300))
+
+    def test_cancel_preserves_queued_commands(self):
+        signal = threading.Event()
+        signal.set()
+        with patch.object(bot, "cancellations", {11: signal}):
+            bot.dispatch_batch(
+                [
+                    {"update_id": 901, "message": message("/stats")},
+                    {"update_id": 902, "message": message("unused")},
+                    {"update_id": 903, "message": message("/cancel")},
+                ]
+            )
+            bot.drain()
+        self.assertTrue(any("STATISTICS" in p.get("text", "") for method, p in self.calls))
+        self.assertEqual(self.db.receipts.find_one({"_id": 902})["state"], "cancelled")
+        self.assertFalse(signal.is_set())
+
+    def test_replaced_join_prompt_remains_tracked(self):
+        bot.joinmessage_pending.add(11)
+        bot.settings_prompts[11] = 51
+        bot.page_messages[11] = {51}
+        fresh = bot._sent(bot._input_prompt(11, "<i>Please resend the post.</i>"))
+        self.assertEqual(bot.settings_prompts[11], fresh)
+        self.assertEqual(bot.page_messages[11], {fresh})
+
+    def test_broadcast_stops_before_actor_slot_available(self):
+        bot.broadcasts.create(11, message("source"), [91], True)
+        with patch.object(bot.lanes["owner"], "kick"):
+            bot.dispatch_batch([{"update_id": 321, "message": message("/cancel")}])
+            self.assertEqual(self.db.broadcasts.find_one()["state"], "cancelled")
+            self.assertEqual(self.db.receipts.find_one()["state"], "pending")
+        bot.lanes["owner"].kick()
+        bot.drain()
+        self.assertTrue(any("Broadcast cancelled" in p.get("text", "") for _, p in self.calls))
+
+    def test_recovered_settings_delivery_activates_panel(self):
+        self.db.receipts.insert_one(
+            dict(
+                _id=891,
+                state="waiting",
+                lane="owner",
+                destination=11,
+                operation="/settings",
+                source=77,
+                due=0,
+                resume=dict(
+                    method="sendMessage",
+                    timeout=5,
+                    payload=dict(
+                        chat_id=11,
+                        reply_markup={"inline_keyboard": [[{"callback_data": "v|abc|settings:start"}]]},
+                    ),
+                ),
+            )
+        )
+        bot._recover_receipts()
+        bot.drain()
+        self.assertEqual(bot.settings_panels[11], 101)
+        self.assertEqual(bot.panel_tokens[11][0], "abc")
+        self.assertEqual([m for m, _ in self.calls], ["sendMessage", "deleteMessages"])
+        self.assertIn(77, self.calls[-1][1]["message_ids"])
+
+    def test_legacy_interrupted_command_redaction(self):
+        self.db.receipts.insert_one(dict(_id=892, state="running", command={"message": message("/start")}))
+        bot._recover_receipts()
+        row = self.db.receipts.find_one()
+        self.assertEqual(
+            (row["state"], row["destination"], row["source"], row["operation"]), ("review", 11, 21, "/start")
+        )
+        self.assertNotIn("command", row)

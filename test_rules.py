@@ -113,7 +113,11 @@ class Screens(unittest.TestCase):
         self.assertNotIn("settings:main", str(self.calls[-2]))
         self.tap("nested:startcfg:caption")
         self.tap("nested:startcfg:caption_edit")
-        self.assertIn("nested:startcfg:caption", str(self.calls[-1]))
+        self.assertIn("nested:startcfg:caption", str(self.calls[-2]))
+        self.assertNotIn("Send the new", self.calls[-2][1]["text"])
+        self.assertEqual(self.calls[-1][0], "sendMessage")
+        self.assertIn("Send the new", self.calls[-1][1]["text"])
+        self.assertNotIn("reply_markup", self.calls[-1][1])
         bot.nested_panels.clear()
         self.tap("nested:startcfg:caption")
         self.tap("nested:startcfg:main")
@@ -122,7 +126,7 @@ class Screens(unittest.TestCase):
         self.assertEqual(
             {p["message_id"] for m, p in self.calls if m == "editMessageText"}, {101}
         )
-        self.assertEqual(sum(m == "sendMessage" for m, p in self.calls), 2)
+        self.assertEqual(sum(m == "sendMessage" for m, p in self.calls), 3)
 
     def test_page_prompts(self):
         self.command("/settings")

@@ -6,8 +6,6 @@ import os
 import re
 import threading
 import time
-from collections import deque
-from concurrent.futures import Future
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from urllib.parse import urlsplit
@@ -120,23 +118,116 @@ flood_until = {}
 flood_lock = threading.Lock()
 
 
+def _scopes(method, payload):
+    yield "bot"
+    yield method
+    if method.startswith(("send", "copy", "editMessage")) or method == "pinChatMessage":
+        yield "messages"
+    if payload.get("chat_id") is not None:
+        yield f"chat:{payload['chat_id']}"
+
+
+def _restore_limits():
+    now = time.time()
+    mongo_db.cooldowns.create_index("expires", expireAfterSeconds=0)
+    with flood_lock:
+        flood_until.clear()
+        for row in mongo_db.cooldowns.find({"until": {"$gt": now}}, {"until": 1}):
+            flood_until[row["_id"]] = row["until"]
+
+
+def _save_limit(method, payload, result):
+    scopes = list(_scopes(method, payload))
+    explicit = result.get("scope")
+    if explicit in ("bot", "global"):
+        scope = "bot"
+    elif explicit == "chat" and "chat_id" in payload:
+        scope = scopes[-1]
+    elif explicit == "method" or "messages" not in scopes:
+        scope = method
+    else:
+        scope = "messages"
+    now = time.time()
+    with flood_lock:
+        for name in [name for name, end in flood_until.items() if end <= now]:
+            del flood_until[name]
+        until = flood_until[scope] = max(flood_until.get(scope, 0), now + result["wait"])
+    while mongo_ready and not stop.is_set() and time.time() < until:
+        try:
+            mongo_db.cooldowns.update_one(
+                {"_id": scope},
+                {"$max": {"until": until, "expires": datetime.fromtimestamp(until, timezone.utc)}},
+                upsert=True,
+            )
+            break
+        except PyMongoError:
+            stop.wait(min(3, max(0, until - time.time())))
+    return dict(result, until=until, wait=max(0.000001, until - time.time()))
+
+
 def _once(method, payload, timeout, files=None):
     if not BOT_TOKEN or stop.is_set():
         return {"ok": False, "cancelled": True}
-    scope = ("send" if method.startswith("send") or method=="copyMessage" else method, payload.get("chat_id"))
+    key = getattr(joining, "receipt", None)
+    stage = {"stage": method, "target": payload.get("chat_id"), "message_id": payload.get("message_id")}
+
     with flood_lock:
-        remaining = flood_until.get(scope,0) - time.monotonic()
-        if remaining > 0:
-            return {"ok":False,"wait":remaining}
-        flood_until.pop(scope,None)
-    result = request_once(_session(), BOT_TOKEN, method, payload, timeout, files)
-    if result.get("wait") and not result.get("connect_timeout"):
+        until = max(flood_until.get(name, 0) for name in _scopes(method, payload))
+    remaining = until - time.time()
+    if remaining > 0:
+        result = {"ok": False, "wait": remaining, "until": until}
+    else:
+        if key and method != "getMe":
+            # A process exit after this write is ambiguous. Clear any replayable marker first.
+            mongo_db.receipts.update_one(
+                key,
+                {
+                    "$set": dict(stage, outcomes=joining.outcomes, state="running"),
+                    "$unset": {"resume": "", "due": ""},
+                },
+            )
         with flood_lock:
-            now = time.monotonic()
-            if len(flood_until)>=256:
-                for key in [key for key,value in flood_until.items() if value<=now]:
-                    del flood_until[key]
-            flood_until[scope] = max(flood_until.get(scope,0), now + result["wait"])
+            until = max(flood_until.get(name, 0) for name in _scopes(method, payload))
+        remaining = until - time.time()
+        result = (
+            {"ok": False, "wait": remaining, "until": until}
+            if remaining > 0
+            else request_once(_session(), BOT_TOKEN, method, payload, timeout, files)
+        )
+        if result.get("wait") and not result.get("connect_timeout") and "until" not in result:
+            result = _save_limit(method, payload, result)
+    if key:
+        if "until" in result and method != "getMe":
+            # Only a confirmed refusal (or a local gate) permits replay. Store
+            # file references, never multipart bytes. No replay after an unknown.
+            resume = dict(method=method, payload=payload, timeout=timeout)
+            if files:
+                field, (filename, raw, mime) = next(iter(files.items()))
+                resume["file"] = dict(
+                    field=field,
+                    filename=filename,
+                    mime=mime,
+                    digest=hashlib.sha256(raw).hexdigest(),
+                    media_id=getattr(joining, "media_id", None),
+                )
+            fields = dict(stage, due=result["until"], outcomes=joining.outcomes)
+            if not joining.uncertain:
+                fields.update(state="waiting", resume=resume)
+            mongo_db.receipts.update_one(key, {"$set": fields})
+        elif method != "getMe" and not result.get("wait"):
+            value = result.get("result")
+            outcome = dict(
+                stage,
+                status="confirmed"
+                if result.get("ok")
+                else ("unknown" if result.get("unknown") else "refused"),
+            )
+            if isinstance(value, dict) and value.get("message_id"):
+                outcome["message_id"] = value["message_id"]
+            joining.outcomes.append(outcome)
+            if result.get("unknown"):
+                mongo_db.receipts.update_one(key, {"$set": {"outcomes": joining.outcomes}})
+                joining.uncertain = True
     return result
 
 
@@ -155,7 +246,7 @@ def tg(method, payload=None, timeout=35, *, panel=False):
                     for reason in ("message to edit not found", "message can't be edited")):
                 fields = dict(payload)
                 previous = fields.pop("message_id", None)
-                result = retry(_once, "sendMessage", fields, timeout, stop=stop)
+                result = retry(_once, "sendMessage", fields, timeout, stop=stop, cancel=getattr(joining,"cancel",None))
                 if _sent(result):
                     settings_panels[uid] = _sent(result)
                     if uid in start_setup_pending:
@@ -507,7 +598,11 @@ def _send_stored_media(method, payload, media_id):
         if getattr(joining, "active", False):
             result = _once(method, data, 90, files)
         else:
-            result = retry(_once, method, data, 90, files, stop=stop)
+            joining.media_id=media_id
+            try:
+                result = retry(_once, method, data, 90, files, stop=stop, cancel=getattr(joining,"cancel",None))
+            finally:
+                joining.media_id=None
         if result.get("ok") and media_key:
             media = result["result"].get(media_key)
             if isinstance(media, list):
@@ -761,36 +856,64 @@ def _start_prompt_text(kind, slot=None, step=None):
     return f"<i>Send the label to display on button {slot} in your welcome message.</i>"
 
 
-def _edit_start_setup_prompt(setup, text):
-    """Edit the active owner panel in place instead of creating prompt messages."""
-    kind = setup["kind"]
-    parent = "buttons" if kind == "button" else kind
-    if kind == "button" and setup["step"] == "url":
-        parent = f'button:{setup["slot"]}'
-    result = tg("editMessageText", {
-        "chat_id": int(setup["chat_id"]),
-        "message_id": int(setup["message_id"]),
-        "text": f"<b><u>EDIT {kind.upper()}</u></b>\n\n{text}",
-        "parse_mode": "HTML",
-        "reply_markup": _route({"inline_keyboard": [[{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "startcfg:" + parent}]]}, setup["chat_id"]),
-        "disable_web_page_preview": True,
-    }, timeout=10, panel=True)
-    error = str((result or {}).get("description") or "").lower()
-    if result and "message is not modified" in error:
-        return {"ok": True, "description": "Message is not modified"}
-    if not result.get("ok"):
-        _clear_start_setup(setup["chat_id"])
+def _input_prompt(uid, text):
+    """Keep the previous prompt usable until its replacement is confirmed."""
+    old = set(page_messages.get(uid, ()))
+    result = send_text(uid, text, parse_mode="HTML")
+    fresh = _sent(result)
+    if fresh:
+        if uid in joinmessage_pending:
+            settings_prompts[uid] = fresh
+        old.discard(fresh)
+        page_messages.setdefault(uid, set()).difference_update(old)
+        _delete(uid, old)
     return result
 
 
+def _open_setup(setup):
+    uid, kind = setup["chat_id"], setup["kind"]
+    parent = "buttons" if kind == "button" else kind
+    title = kind.upper()
+    if kind == "button":
+        title = "BUTTON LABEL"
+        if setup["step"] == "url":
+            parent = f"button:{setup['slot']}"
+            title = "BUTTON URL"
+    body = {
+        "CAPTION": "This caption appears alongside the media in your welcome message.",
+        "MEDIA": "Your welcome message can include a custom image or animation.",
+        "BUTTON LABEL": "This label appears on the link button below your welcome message.",
+        "BUTTON URL": "This link opens when someone taps your custom welcome button.",
+    }[title]
+    result = tg(
+        "editMessageText",
+        {
+            "chat_id": uid,
+            "message_id": setup["message_id"],
+            "text": f"<b><u>EDIT {title}</u></b>\n\n<i>{body}</i>",
+            "parse_mode": "HTML",
+            "reply_markup": _route(
+                {"inline_keyboard": [[{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "startcfg:" + parent}]]}, uid
+            ),
+            "disable_web_page_preview": True,
+        },
+        timeout=10,
+        panel=True,
+    )
+    if not result.get("ok") and "not modified" not in result.get("description", "").lower():
+        return
+    setup["message_id"] = settings_panels.get(uid, setup["message_id"])
+    prompt = _input_prompt(uid, _start_prompt_text(kind, setup.get("slot"), setup.get("step")))
+    if _sent(prompt):
+        start_setup_pending[uid] = setup
+    elif not prompt.get("unknown"):
+        restored = _edit_start_panel(uid, setup["message_id"], "buttons" if kind == "button" else kind)
+        if restored and restored.get("ok"):
+            _leave_page(uid)
+
+
 def _clear_start_setup(user_id):
-    # Pending input and prompt IDs stay in memory only; no temporary database records.
-    setup = start_setup_pending.pop(int(user_id), None)
-    if setup and setup.get("prompt_message_id"):
-        tg("deleteMessage", {
-            "chat_id": int(setup["chat_id"]),
-            "message_id": int(setup["prompt_message_id"]),
-        }, timeout=8)
+    start_setup_pending.pop(int(user_id), None)
 
 
 def _delete_user_input(message):
@@ -1064,7 +1187,7 @@ def _default_send(path, payload):
                 raw = source.read()
             png = raw.startswith(b"\x89PNG")
             photo = ("default_start.png" if png else "default_start.jpg", raw, "image/png" if png else "image/jpeg")
-            result = retry(_once, "sendPhoto", data, 25, {"photo":photo}, stop=stop)
+            result = retry(_once, "sendPhoto", data, 25, {"photo":photo}, stop=stop, cancel=getattr(joining,"cancel",None))
             photos = (result.get("result") or {}).get("photo") or []
             if result.get("ok") and photos:
                 default_photo = photos[-1]["file_id"]
@@ -1196,21 +1319,13 @@ def _leave_page(uid):
 
 
 def _broadcast_wait_expired(uid, expected):
-    with actor_locks[uid % len(actor_locks)]:
+    with owner_locks[uid]:
         if broadcast_prompts.get(uid) != expected:
             return
         _forget_inputs(uid)
-        send_text(uid, "Broadcast cancelled because no message arrived within 30 seconds.")
-        _delete(uid, [expected])
-        page_messages.get(uid, set()).discard(expected)
-
-
-def _clear_settings_prompt(user_id, chat_id=None):
-    mid = settings_prompts.pop(user_id, None)
-    joinmessage_pending.discard(user_id)
-    if mid:
-        page_messages.get(user_id, set()).discard(mid)
-        _delete(user_id, [mid])
+        if _sent(send_text(uid, "Broadcast cancelled because no message arrived within 30 seconds.")):
+            _delete(uid, [expected])
+            page_messages.get(uid, set()).discard(expected)
 
 
 def _settings_keyboard(page="main", back_to_settings=True):
@@ -1310,7 +1425,8 @@ def _command(uid, user, command):
         _forget_inputs(uid)
         if broadcasts is None:
             return send_text(uid, "Setup closed. Broadcast cancellation could not be confirmed. Please retry.")
-        stopped = broadcasts.cancel(uid)
+        receipt = getattr(joining, "receipt", None) or {}
+        stopped = broadcasts.cancel(uid, receipt["_id"]) if receipt else broadcasts.cancel(uid)
         return send_text(uid, "✨ Broadcast cancelled." if stopped else "✨ Setup cancelled. Your saved settings are unchanged.")
     if command == "/empty":
         if clear_join_message():
@@ -1332,6 +1448,39 @@ def _valid_url(value):
         return False
 
 
+def _finish_command(user_id, command, source, fresh, old, previous):
+    """Commit a new interface only after Telegram confirms its message ID."""
+    _forget_inputs(user_id)
+    nested_panels.discard(user_id)
+    page_messages.pop(user_id, None)
+    settings_panels.pop(user_id, None)
+    if command in ("/settings", "/setstart", "/joinmessage"):
+        settings_panels[user_id] = fresh
+    elif is_global_admin(user_id):
+        page_messages[user_id] = {fresh}
+    if command in ("/broadcast", "/pbroadcast"):
+        broadcast_pending.add(user_id)
+        broadcast_modes[user_id] = command == "/pbroadcast"
+        broadcast_prompts[user_id] = fresh
+        timer = threading.Timer(30, _broadcast_wait_expired, args=(user_id, fresh))
+        timer.daemon = True
+        broadcast_timers[user_id] = timer
+        timer.start()
+    if mongo_ready:
+        try:
+            prior = (
+                mongo_db.ui_replies.find_one_and_update(
+                    {"_id": user_id}, {"$set": {"reply": fresh}}, upsert=True
+                )
+                or {}
+            )
+            if prior.get("reply"):
+                old.add(prior["reply"])
+        except Exception:
+            log.warning("Unable to save the latest reply ID")
+    _delete(user_id, [source, previous, *sorted(old - {fresh})])
+
+
 def handle_admin_message(message):
     chat = message.get("chat") or {}
     user = message.get("from") or {}
@@ -1343,7 +1492,7 @@ def handle_admin_message(message):
         command = text.split()[0].split("@", 1)[0].lower()
         if command != "/start" and not is_global_admin(user_id):
             return
-        with actor_locks[user_id % len(actor_locks)]:
+        with owner_locks.get(user_id,threading.RLock()):
             old = set(page_messages.get(user_id, ()))
             previous = settings_panels.get(user_id)
             try:
@@ -1354,32 +1503,7 @@ def handle_admin_message(message):
             fresh = _sent(result)
             if not fresh:
                 return
-            _forget_inputs(user_id)
-            nested_panels.discard(user_id)
-            page_messages.pop(user_id, None)
-            settings_panels.pop(user_id, None)
-            if command in ("/settings", "/setstart", "/joinmessage"):
-                settings_panels[user_id] = fresh
-            elif is_global_admin(user_id):
-                page_messages[user_id] = {fresh}
-            if command in ("/broadcast", "/pbroadcast"):
-                broadcast_pending.add(user_id)
-                broadcast_modes[user_id] = command == "/pbroadcast"
-                broadcast_prompts[user_id] = fresh
-                timer = threading.Timer(30, _broadcast_wait_expired, args=(user_id, fresh))
-                timer.daemon = True
-                broadcast_timers[user_id] = timer
-                timer.start()
-            if mongo_ready:
-                try:
-                    prior = mongo_db.ui_replies.find_one_and_update(
-                        {"_id": user_id}, {"$set": {"reply": fresh}}, upsert=True
-                    ) or {}
-                    if prior.get("reply"):
-                        old.add(prior["reply"])
-                except Exception:
-                    log.warning("Unable to save the latest reply ID")
-            _delete(user_id, [message["message_id"], previous, *sorted(old - {fresh})])
+            _finish_command(user_id, command, message["message_id"], fresh, old, previous)
         return
     if not is_global_admin(user_id):
         return
@@ -1388,7 +1512,7 @@ def handle_admin_message(message):
         _forget_inputs(user_id)
         send_text(user_id,"Settings changed. Open the page again before sending new content.")
         return
-    with actor_locks[user_id % len(actor_locks)]:
+    with owner_locks.get(user_id,threading.RLock()):
         if user_id in broadcast_pending:
             if not broadcasts or not mongo_ready:
                 send_text(user_id, "The database is temporarily unavailable. Try again later.")
@@ -1416,23 +1540,20 @@ def handle_admin_message(message):
         kind = setup.get("kind")
         if kind == "caption":
             if message.get("text") is None:
-                _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>Please send the caption as a text message.</i>" + _start_prompt_text("caption"))
+                _input_prompt(user_id, "<i>Please send the caption as a text message.</i>" + _start_prompt_text("caption"))
                 return
             if _utf16_len(message.get("text", "")) > 1024:
-                _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>The caption exceeds Telegram's 1,024-character media limit. Please try again.</i>" + _start_prompt_text("caption"))
+                _input_prompt(user_id, "<i>The caption exceeds Telegram's 1,024-character media limit. Please try again.</i>" + _start_prompt_text("caption"))
                 return
             if _replace_settings_document("start_caption", {
                 "text": message.get("text", ""), "entities": message.get("entities") or [],
             }):
                 _delete_user_input(message)
-                _clear_start_setup(user_id)
+                _forget_inputs(user_id)
                 _edit_start_panel(setup["chat_id"], setup["message_id"], "caption")
-                send_text(chat_id, "<i>✨ Welcome caption updated.</i>", parse_mode="HTML")
+                _input_prompt(chat_id, "<i>✨ Welcome caption updated.</i>")
             else:
-                _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>Could not save the caption. Please try again.</i>" + _start_prompt_text("caption"))
+                _input_prompt(user_id, "<i>Could not save the caption. Please try again.</i>" + _start_prompt_text("caption"))
             return
         if kind == "media":
             document = message.get("document") or {}
@@ -1443,56 +1564,46 @@ def handle_admin_message(message):
             )
             supported_media = bool(message.get("photo") or message.get("animation") or is_gif_document)
             if not supported_media:
-                _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>Only GIFs and images are supported. Send the new start media here.</i>")
+                _input_prompt(user_id, "<i>Only GIFs and images are supported. Send the new start media here.</i>")
                 return
             if not _message_metadata_precheck(message):
-                _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>Choose a welcome image or GIF no larger than 10 MiB and send it again.</i>")
+                _input_prompt(user_id, "<i>Choose a welcome image or GIF no larger than 10 MiB and send it again.</i>")
                 return
             metadata = _message_metadata(message)
             if not metadata or metadata.get("content_type") == "text":
-                _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>Could not save this welcome media. Please try another image or GIF.</i>")
+                _input_prompt(user_id, "<i>Could not save this welcome media. Please try another image or GIF.</i>")
                 return
             metadata["caption"] = None
             metadata["caption_entities"] = None
             if _replace_settings_document("start_media", metadata):
                 _delete_user_input(message)
-                _clear_start_setup(user_id)
+                _forget_inputs(user_id)
                 _edit_start_panel(setup["chat_id"], setup["message_id"], "media")
-                send_text(chat_id, "<i>✨ Welcome media added.</i>", parse_mode="HTML")
+                _input_prompt(chat_id, "<i>✨ Welcome media added.</i>")
             else:
-                _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>Could not save the welcome media. Please send the image or GIF again.</i>")
+                _input_prompt(user_id, "<i>Could not save the welcome media. Please send the image or GIF again.</i>")
             return
         if kind == "button" and setup.get("step") == "text":
             value = str(message.get("text") or "")
             if not value.strip() or _utf16_len(value) > 64:
-                _delete_user_input(message)
-                _edit_start_setup_prompt(setup, f"<i>Button text must contain 1–64 characters. Send the text for Button {setup['slot']} again.</i>")
+                _input_prompt(user_id, f"<i>Button text must contain 1–64 characters. Send the text for Button {setup['slot']} again.</i>")
                 return
-            slot = int(setup["slot"])
-            setup["step"], setup["button_text"] = "url", value
-            _delete_user_input(message)
-            _edit_start_setup_prompt(setup, _start_prompt_text("button", slot, "url"))
+            _open_setup(dict(setup,step="url",button_text=value,label_id=message["message_id"]))
             return
         if kind == "button" and setup.get("step") == "url":
             value = str(message.get("text") or "").strip()
             if not _valid_url(value):
-                _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>Please send a valid http:// or https:// URL.</i>" +
+                _input_prompt(user_id, "<i>Please send a valid http:// or https:// URL.</i>" +
                                          _start_prompt_text("button", setup["slot"], "url"))
                 return
             slot = int(setup["slot"])
             if _save_start_button(slot, {"text": setup["button_text"], "url": value, "enabled": True}):
-                _delete_user_input(message)
-                _clear_start_setup(user_id)
+                _delete(user_id,[setup.get("label_id"),message["message_id"]])
+                _forget_inputs(user_id)
                 _edit_start_panel(setup["chat_id"], setup["message_id"], "buttons")
-                send_text(chat_id, f"<i>✨ Welcome button {slot} added.</i>", parse_mode="HTML")
+                _input_prompt(chat_id, f"<i>✨ Welcome button {slot} added.</i>")
             else:
-                _delete_user_input(message)
-                _edit_start_setup_prompt(setup, "<i>Could not save the button URL. Please try again.</i>" +
+                _input_prompt(user_id, "<i>Could not save the button URL. Please try again.</i>" +
                                          _start_prompt_text("button", slot, "url"))
             return
 
@@ -1501,7 +1612,7 @@ def handle_admin_message(message):
     if not pending:
         return
     if not mongo_ready:
-        send_text(chat_id, "The database is temporarily unavailable. Please try again later.")
+        _input_prompt(chat_id,"<i>Storage is temporarily unavailable. Please try again.</i>")
         return
     if not _message_metadata_precheck(message):
         send_text(chat_id, "❌ Media save failed. Ensure the file is 10 MiB or smaller, then try again.")
@@ -1511,12 +1622,12 @@ def handle_admin_message(message):
         _delete_user_input(message)
         with joinmessage_lock:
             joinmessage_pending.discard(user_id)
-        _leave_page(user_id)
+        _forget_inputs(user_id)
         if user_id in settings_panels:
             _show_settings_panel(chat_id, user_id, "join")
-        send_text(chat_id, "<i>✨ Join message saved successfully.</i>", parse_mode="HTML")
+        _input_prompt(chat_id, "<i>✨ Join message saved successfully.</i>")
     else:
-        send_text(chat_id, "<i>Could not save the join message. Please try again.</i>", parse_mode="HTML")
+        _input_prompt(chat_id, "<i>Could not save the join message. Please try again.</i>")
 
 
 def _send_personalized_join_message(saved, user, chat, user_chat_id):
@@ -1571,7 +1682,9 @@ def handle_callback_query(callback):
     if (data not in {"about:open", "startcfg:caption_show", "startcfg:caption_default",
                       "startcfg:media_remove", "startcfg:about_toggle"}
             and not data.startswith("startcfg:button:")):
-        tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
+        answer = tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
+        if answer and answer.get("cancelled"):
+            return
     if data in {"about:open", "about:back"}:
         if data == "about:open" and not _about_enabled():
             tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
@@ -1609,16 +1722,12 @@ def handle_callback_query(callback):
             if result.get("ok") or "not modified" in result.get("description", "").lower():
                 _leave_page(user_id)
         elif action == "join_set":
-            previous_prompt = settings_prompts.get(user_id)
-            prompt = send_text(chat_id,
-                "<i>Send the text or media post to deliver after a successful approval. Formatting, media and inline buttons are preserved. Variables: <code>{mention}</code>, <code>{chat}</code>, <code>{bot_mention}</code>. Send /cancel to stop.</i>",
-                parse_mode="HTML")
-            prompt_data = (prompt or {}).get("result") or {}
-            if prompt and prompt.get("ok") and prompt_data.get("message_id"):
-                if previous_prompt:
-                    _clear_settings_prompt(user_id)
+            prompt = _input_prompt(chat_id,
+                "<i>Send the text or media post to deliver after approval. Formatting and inline buttons are preserved. "
+                "Use </i><code>{mention}</code><i>, </i><code>{chat}</code><i> or </i><code>{bot_mention}</code><i>. Send /cancel to stop.</i>")
+            if _sent(prompt):
                 joinmessage_pending.add(user_id)
-                settings_prompts[user_id] = int(prompt_data["message_id"])
+                settings_prompts[user_id] = _sent(prompt)
         elif action == "join_preview":
             saved = get_join_message()
             if saved:
@@ -1642,8 +1751,6 @@ def handle_callback_query(callback):
 
     if data.startswith("startcfg:"):
         action = data.split(":", 1)[1]
-        if action in ("caption_edit", "media_edit") or action.startswith("button:"):
-            _leave_page(user_id)
         if action in ("main", "caption", "media", "buttons"):
             result = _edit_start_panel(chat_id, message_id, action)
             if result.get("ok") or "not modified" in result.get("description", "").lower():
@@ -1657,8 +1764,7 @@ def handle_callback_query(callback):
                 tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
                     "text": "Could not update About availability.", "show_alert": True})
         elif action == "caption_edit":
-            start_setup_pending[user_id] = {"kind": "caption", "chat_id": chat_id, "message_id": message_id}
-            _edit_start_setup_prompt(start_setup_pending[user_id], _start_prompt_text("caption"))
+            _open_setup({"kind":"caption","chat_id":chat_id,"message_id":message_id})
         elif action == "caption_show":
             import html
             caption_record = _start_caption_record() or {}
@@ -1691,14 +1797,13 @@ def handle_callback_query(callback):
                 tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
                     "text": "Could not restore the default caption. Database unavailable.", "show_alert": True})
         elif action == "media_edit":
-            start_setup_pending[user_id] = {"kind": "media", "chat_id": chat_id, "message_id": message_id}
-            _edit_start_setup_prompt(start_setup_pending[user_id], _start_prompt_text("media"))
+            _open_setup({"kind":"media","chat_id":chat_id,"message_id":message_id})
         elif action == "media_remove":
             if mongo_ready:
                 try:
                     mongo_db.settings.delete_one({"_id": "start_media"})
                     _invalidate_start_settings_cache()
-                    _clear_start_setup(user_id)
+                    _leave_page(user_id)
                     _edit_start_panel(chat_id, message_id, "media")
                     send_text(chat_id, "<i>✨ Welcome media removed.</i>", parse_mode="HTML")
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
@@ -1723,16 +1828,14 @@ def handle_callback_query(callback):
             if _start_button_enabled(current):
                 saved = _save_start_button(slot, {})
                 if saved:
-                    _clear_start_setup(user_id)
+                    _leave_page(user_id)
                     _edit_start_panel(chat_id, message_id, "buttons")
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
                 else:
                     tg("answerCallbackQuery", {"callback_query_id": callback.get("id"),
                         "text": "Could not update this button. Please try again.", "show_alert": True})
             else:
-                start_setup_pending[user_id] = {"kind": "button", "step": "text", "slot": slot,
-                                                "chat_id": chat_id, "message_id": message_id}
-                _edit_start_setup_prompt(start_setup_pending[user_id], _start_prompt_text("button", slot, "text"))
+                _open_setup({"kind":"button","step":"text","slot":slot,"chat_id":chat_id,"message_id":message_id})
                 tg("answerCallbackQuery", {"callback_query_id": callback.get("id")})
         return
 
@@ -1746,7 +1849,7 @@ def process_update(update):
 
 
 poller_state = {"alive": False, "last_success": None, "last_error": None, "tick": 0, "waiting": 0}
-actor_locks = [threading.RLock() for _ in range(64)]
+owner_locks = {uid:threading.RLock() for uid in OWNER_IDS}
 
 
 def _actor(update):
@@ -1754,114 +1857,375 @@ def _actor(update):
     return (item.get("from") or {}).get("id")
 
 
-_commands = {"start","setstart","default","joinmessage","empty","broadcast","pbroadcast",
-             "stats","cancel","commands","settings"}
-pending_lock = threading.Lock()
-pending_actors = {}
-pending_slots = threading.BoundedSemaphore(256)
+_commands = {
+    "start",
+    "setstart",
+    "default",
+    "joinmessage",
+    "empty",
+    "broadcast",
+    "pbroadcast",
+    "stats",
+    "cancel",
+    "commands",
+    "settings",
+}
 cancellations = {uid: threading.Event() for uid in OWNER_IDS}
+review_days = 30
 
 
-def _process_user(uid, update, durable):
-    key = {"_id":update["update_id"]}
-    if durable:
-        claimed = mongo_db.receipts.update_one(dict(key,state="pending"), {"$set":{"state":"running"}})
-        if not claimed.matched_count:
+def _expires(days):
+    return datetime.now(timezone.utc) + timedelta(days=days)
+
+
+class Inbox:
+    """Mongo holds the backlog. At most four actors per lane can run at once."""
+
+    def __init__(self, pool, lane):
+        self.pool = pool
+        self.lane = lane
+        self.lock = threading.Lock()
+        self.busy = set()
+        self.runners = 0
+        self.epoch = 0
+
+    def kick(self):
+        with self.lock:
+            self.epoch += 1
+            if self.runners >= 4:
+                return
+            self.runners += 1
+        self.pool.submit(self.run)
+
+    def run(self):
+        while True:
+            with self.lock:
+                if stop.is_set():
+                    self.runners -= 1
+                    return
+                version, busy = self.epoch, list(self.busy)
+            try:
+                row = mongo_db.receipts.find_one(
+                    {"state": "pending", "lane": self.lane, "destination": {"$nin": busy}}, sort=[("_id", 1)]
+                )
+            except PyMongoError:
+                stop.wait(3)
+                continue
+            with self.lock:
+                if not row:
+                    if version != self.epoch:
+                        continue
+                    self.runners -= 1
+                    return
+                uid = row["destination"]
+                if uid in self.busy:
+                    continue
+                self.busy.add(uid)
+            try:
+                _run_actor(row)
+            finally:
+                with self.lock:
+                    self.busy.remove(uid)
+                    self.epoch += 1
+
+
+lanes = {"owner": Inbox(owners, "owner"), "public": Inbox(public, "public")}
+
+
+def _resume_wait(row):
+    """Finish exactly one interrupted API step, never replay the owner mutation."""
+    cancel = joining.cancel
+    while (delay := row["due"] - time.time()) > 0:
+        if (cancel or stop).wait(min(delay, threading.TIMEOUT_MAX)):
             return
-    else:
+    op = row["resume"]
+    files = None
+    if attachment := op.get("file"):
+        if attachment["media_id"] is not None:
+            reader = media_bucket.open_download_stream(ObjectId(attachment["media_id"]))
+        else:
+            reader = open(os.path.join(os.path.dirname(__file__), "assets", "default_start.jpg"), "rb")
         try:
-            mongo_db.receipts.insert_one(dict(key,state="running"))
-        except DuplicateKeyError:
-            return
+            data = reader.read(MAX_MEDIA_BYTES + 1)
+        finally:
+            reader.close()
+        if hashlib.sha256(data).hexdigest() != attachment["digest"]:
+            raise ValueError("Pending asset has changed")
+        files = {attachment["field"]: (attachment["filename"], data, attachment["mime"])}
+    result = retry(_once, op["method"], op["payload"], op["timeout"], files, stop=stop, cancel=cancel)
+    command = row["operation"]
+    if command.startswith("/") and op["method"].startswith("send") and (fresh := _sent(result)):
+        uid = row["destination"]
+        if command == "/start":
+            _record_start_activity(uid)
+        if command in ("/settings", "/setstart", "/joinmessage"):
+            keyboard = op["payload"].get("reply_markup", {}).get("inline_keyboard", [])
+            actions = frozenset(b["callback_data"] for line in keyboard for b in line)
+            if actions:
+                token = next(iter(actions)).split("|")[1]
+                panel_tokens[uid] = (token, config_revision, actions)
+        _finish_command(
+            uid, command, row.get("source"), fresh, set(page_messages.get(uid, ())), settings_panels.get(uid)
+        )
+    # Session-only setup state cannot safely be fabricated after restart.
+    if row["operation"] in ("input", "callback", "input_reference", "broadcast_source"):
+        joining.uncertain = True
+
+
+def _run_actor(row):
+    key = {"_id": row["_id"]}
+    uid = row["destination"]
+    while not stop.is_set():
+        try:
+            stage = {"state": "waiting"} if "resume" in row else {"state": "running", "stage": "dispatch"}
+            claim = mongo_db.receipts.update_one(dict(key, state="pending"), {"$set": stage})
+            if not claim.matched_count:
+                return
+            break
+        except PyMongoError:
+            stop.wait(3)
+    else:
+        return
+    event = row.get("command")
+    joining.receipt = key
+    joining.outcomes = row.get("outcomes", [])
+    joining.uncertain = False
+    # Only setup work belongs to a later /cancel. Never swallow unrelated
+    # commands queued before it (especially /start and saved-setting resets).
+    setup = row["operation"] in {
+        "callback",
+        "input",
+        "input_reference",
+        "broadcast_source",
+        "/broadcast",
+        "/pbroadcast",
+    }
+    joining.cancel = cancellations.get(uid) if setup else None
     try:
-        if (update.get("message") or {}).get("text") == "/cancel" and uid in cancellations:
+        if row["operation"] == "/cancel" and uid in cancellations:
             cancellations[uid].clear()
-        joining.cancel = cancellations.get(uid)
-        joining.uncertain = False
-        with actor_locks[uid % len(actor_locks)]:
-            process_update(update)
-        state = "review" if joining.uncertain else "done"
+        if "resume" in row:
+            if row["lane"] == "owner" and uid not in OWNER_IDS:
+                raise PermissionError("Owner revoked")
+            _resume_wait(row)
+        elif not (joining.cancel and joining.cancel.is_set()):
+            if row["operation"] in ("input", "input_reference", "broadcast_source"):
+                with input_lock:
+                    original = inputs.pop(row["_id"], None)
+                if uid not in broadcast_pending and (
+                    uid in start_setup_pending or uid in joinmessage_pending
+                ):
+                    if original is None:
+                        send_text(
+                            uid, "Your original input is still available. Please resend it to finish setup."
+                        )
+                        raise ValueError("Input unavailable")
+                    event["message"].update(original)
+            process_update(event)
+        interrupted = joining.cancel and joining.cancel.is_set()
+        state = "review" if joining.uncertain else ("cancelled" if interrupted else "done")
     except Exception as exc:
         log.error("Update requires review (%s)", type(exc).__name__)
         state = "review"
     finally:
-        joining.cancel = None
-    fields = {"state":state}
-    if state == "done":
-        fields["expires"] = datetime.now(timezone.utc) + timedelta(days=2)
-    mongo_db.receipts.update_one(key, {"$set":fields, "$unset":{"command":""}})
-
-
-def _run_actor(uid):
-    while True:
-        with pending_lock:
-            queue = pending_actors[uid]
-            if not queue:
-                del pending_actors[uid]
-                return
-            update, durable, complete = queue.popleft()
+        joining.cancel = joining.receipt = None
+    change = {"state": state, "expires": _expires(review_days if state == "review" else 2)}
+    remove = {"command": "", "resume": ""}
+    with input_lock:
+        inputs.pop(row["_id"], None)
+    if state == "review":
+        change["outcomes"] = joining.outcomes
+        if joining.outcomes:
+            unresolved = next((o for o in joining.outcomes if o["status"] == "unknown"), None)
+            if unresolved:
+                change.update(stage=unresolved["stage"], target=unresolved["target"])
+    else:
+        remove.update(
+            destination="",
+            source="",
+            stage="",
+            operation="",
+            lane="",
+            due="",
+            target="",
+            outcomes="",
+            message_id="",
+        )
+    while not stop.is_set():
         try:
-            while not stop.is_set():
-                try:
-                    _process_user(uid,update,durable)
-                    break
-                except PyMongoError:
-                    stop.wait(3)
-            if stop.is_set():
-                complete.set_exception(RuntimeError("Stopping"))
-            else:
-                complete.set_result(None)
-        except Exception as exc:
-            complete.set_exception(exc)
-            log.error("Actor stopped processing an update (%s)",type(exc).__name__)
-        finally:
-            pending_slots.release()
+            mongo_db.receipts.update_one(key, {"$set": change, "$unset": remove})
+            return
+        except PyMongoError:
+            stop.wait(3)
 
 
-def _submit_user(uid, update, durable):
-    if uid in cancellations and update.get("message",{}).get("text")=="/cancel":
+def _submit_user(uid, event, operation, source):
+    lane = "owner" if uid in OWNER_IDS else "public"
+    row = dict(
+        state="pending",
+        command=event,
+        destination=uid,
+        operation=operation,
+        source=source,
+        stage="queued",
+        lane=lane,
+    )
+    old = mongo_db.receipts.find_one_and_update(
+        {"_id": event["update_id"]}, {"$setOnInsert": row}, projection={"state": 1}, upsert=True
+    )
+    if old and old["state"] != "pending":
+        if old["state"] in ("review", "done", "cancelled"):
+            with input_lock:
+                inputs.pop(event["update_id"], None)
+        return
+    if operation == "/cancel" and uid in cancellations:
         cancellations[uid].set()
-    pending_slots.acquire()
-    complete = Future()
-    with pending_lock:
-        first = uid not in pending_actors
-        pending_actors.setdefault(uid, deque()).append((update,durable,complete))
-    if first:
-        (owners if uid in OWNER_IDS else public).submit(_run_actor,uid)
-    return complete
+        # The confirmation may have to wait behind a shared send cooldown.
+        # Stop delivery independently, even if every owner worker is waiting.
+        if broadcasts is not None:
+            broadcasts.cancel(uid, event["update_id"])
+    lanes[lane].kick()
+
+
+# Editor content stays out of durable storage. The receipt retains a source
+# reference for review if the process dies before an input can be consumed.
+input_lock = threading.Lock()
+inputs = {}
 
 
 def dispatch_batch(batch):
     requests = [update for update in batch if "chat_join_request" in update]
     if requests:
         joins.accept(requests)
-    waiting = []
     for update in batch:
         uid = _actor(update)
         if not uid:
             continue
-        message = update.get("message") or {}
-        raw = (message.get("text") or "").strip()
-        if raw.startswith("/"):
-            cmd = raw.split()[0].split("@",1)[0].lower()
-            if cmd[1:] not in _commands or (cmd!="/start" and uid not in OWNER_IDS):
+        callback = update.get("callback_query")
+        message = (callback or {}).get("message") or update.get("message") or {}
+        chat = message.get("chat") or {}
+        if chat.get("id") != uid or not message.get("message_id") or chat.get("type", "private") != "private":
+            continue
+        source = message["message_id"]
+        actor = (callback or message).get("from", {})
+        user = {k: v for k, v in actor.items() if k in ("id", "first_name", "last_name", "username")}
+        compact = {"chat": {"id": uid, "type": "private"}, "message_id": source}
+        event = {"update_id": update["update_id"]}
+        if callback:
+            data = callback.get("data", "")
+            if uid not in OWNER_IDS and data not in ("about:open", "about:back"):
                 continue
-            chat = message.get("chat") or {}
-            if chat.get("type")!="private" or chat.get("id")!=uid:
+            if message.get("text") is not None:
+                compact["text"] = ""
+            event["callback_query"] = {"id": callback["id"], "from": user, "data": data, "message": compact}
+            operation = "callback"
+        else:
+            raw = (message.get("text") or "").strip()
+            compact["from"] = user
+            event["message"] = compact
+            if raw.startswith("/"):
+                operation = raw.split()[0].split("@", 1)[0].lower()
+                if operation[1:] not in _commands or (operation != "/start" and uid not in OWNER_IDS):
+                    continue
+                compact["text"] = operation
+            elif uid in OWNER_IDS:
+                operation = "broadcast_source" if uid in broadcast_pending else "input"
+                if message.get("reply_markup"):
+                    compact["reply_markup"] = message["reply_markup"]
+                # Route by session at execution time so taps and subsequent inputs
+                # received together retain Telegram order.
+                with input_lock:
+                    if len(inputs) < 256:
+                        inputs[update["update_id"]] = {k: message[k] for k in _INPUT_FIELDS if k in message}
+            else:
                 continue
-            # Never retain source posts, command arguments, or partial setup inputs.
-            command = {"update_id":update["update_id"],"message":{
-                "from":{k:v for k,v in message["from"].items() if k in ("id","first_name","last_name","username")},
-                "chat":{"id":uid,"type":"private"}, "message_id":message["message_id"],"text":cmd}}
-            key = {"_id":update["update_id"]}
-            receipt = mongo_db.receipts.find_one_and_update(key,
-                {"$setOnInsert":{"state":"pending","command":command}},projection={"state":1},upsert=True)
-            if not receipt or receipt["state"]=="pending":
-                _submit_user(uid,command,True)
-        elif uid in OWNER_IDS or "callback_query" in update:
-            waiting.append(_submit_user(uid,update,False))
-    for future in waiting:
-        future.result()
+        _submit_user(uid, event, operation, source)
+
+
+_INPUT_FIELDS = (
+    "text",
+    "entities",
+    "caption",
+    "caption_entities",
+    "reply_markup",
+    "photo",
+    "video",
+    "audio",
+    "animation",
+    "document",
+    "voice",
+    "video_note",
+    "sticker",
+    "has_media_spoiler",
+    "show_caption_above_media",
+)
+
+
+def _recover_receipts():
+    rows = mongo_db.receipts
+    rows.create_index([("state", 1), ("lane", 1), ("_id", 1)])
+    # Retain the minimal identity of interrupted commands from older releases.
+    rows.update_many(
+        {"state": "running", "destination": {"$exists": False}, "command.message": {"$exists": True}},
+        [
+            {
+                "$set": {
+                    "destination": "$command.message.from.id",
+                    "source": "$command.message.message_id",
+                    "operation": "$command.message.text",
+                    "stage": "legacy_dispatch",
+                }
+            }
+        ],
+    )
+    # Session-bound input must never be applied to a different owner's later page.
+    rows.update_many(
+        {
+            "state": "running",
+            "command.message.text": "/cancel",
+            "resume": {"$exists": False},
+            "stage": "dispatch",
+        },
+        {"$set": {"state": "pending"}},
+    )
+    rows.update_many(
+        {
+            "$or": [
+                {"state": "running"},
+                {
+                    "state": "pending",
+                    "resume": {"$exists": False},
+                    "operation": {"$in": ["input", "input_reference", "broadcast_source", "callback"]},
+                },
+            ]
+        },
+        {"$set": {"state": "review", "expires": _expires(review_days)}, "$unset": {"command": ""}},
+    )
+    rows.update_many({"state": "waiting", "resume": {"$exists": True}}, {"$set": {"state": "pending"}})
+    for row in rows.find({"state": "pending", "lane": {"$exists": False}}):
+        event = row.get("command")
+        uid = _actor(event)
+        rows.update_one(
+            {"_id": row["_id"]},
+            {
+                "$set": {
+                    "destination": uid,
+                    "operation": event["message"]["text"],
+                    "source": event["message"]["message_id"],
+                    "lane": "owner" if uid in OWNER_IDS else "public",
+                }
+            },
+        )
+    for row in rows.find(
+        {"state": "pending", "operation": "/cancel", "resume": {"$exists": False}}, {"destination": 1}
+    ):
+        uid = row["destination"]
+        if uid in cancellations:
+            cancellations[uid].set()
+            broadcasts.cancel(uid, row["_id"])
+    for lane in rows.distinct("lane", {"state": "pending"}):
+        for _ in range(4):
+            lanes[lane].kick()
 
 
 def drain():
@@ -1872,9 +2236,9 @@ def drain():
 
 
 def _poll_wait(due):
-    poller_state["waiting"] = time.monotonic() + max(0,due-time.time())
-    while (remaining := due-time.time())>0:
-        if stop.wait(min(threading.TIMEOUT_MAX,remaining)):
+    poller_state["waiting"] = time.monotonic() + max(0, due - time.time())
+    while (remaining := due - time.time()) > 0:
+        if stop.wait(min(threading.TIMEOUT_MAX, remaining)):
             break
 
 
@@ -1896,7 +2260,7 @@ def poll_loop():
                 stop.wait(3)
                 continue
             if result.get("wait"):
-                due = time.time() + result["wait"]
+                due = result.get("until",time.time()+result["wait"])
                 while mongo_ready and not stop.is_set() and time.time()<due:
                     try:
                         mongo_db.runtime.update_one({"_id":"poll_wait"},{"$max":{"due":due}},upsert=True)
@@ -2020,15 +2384,11 @@ def _serve():
         return
     threading.Thread(target=_renew, daemon=True, name="poller-lease").start()
     try:
+        _restore_limits()
         mongo_db.broadcast_pages.create_index("generation")
         mongo_db.receipts.create_index("expires", expireAfterSeconds=0)
         mongo_db.receipts.create_index("state")
-        mongo_db.receipts.update_many({"state":"running"}, {"$set":{"state":"review"}, "$unset":{"command":""}})
-        for receipt in mongo_db.receipts.find({"state":"pending"}).sort("_id",1):
-            update = receipt["command"]
-            future = _submit_user(_actor(update),update,True)
-            if update["message"]["text"]=="/cancel":
-                future.result()
+        _recover_receipts()
         joins = Joins(mongo_db, approvals, followups, _once, _welcome_once, get_join_message, stop)
         joins.recover()
         broadcasts.recover()

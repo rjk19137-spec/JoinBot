@@ -19,6 +19,7 @@ For the full tests and benchmark, run an isolated local mongod on loopback port 
 ```sh
 JOINBOT_LOCAL_TEST=1 python -m unittest discover -v
 python bench.py
+JOINBOT_LOCAL_TEST=1 python bench_network.py
 ```
 
 For a matched baseline, put bench.py outside both checkouts and set PYTHONPATH to one checkout at a time. The harness times simulated Telegram calls and measures JSON and BSON payload bytes, excluding network framing. It does not contact Telegram.
@@ -65,7 +66,7 @@ The owner `/setstart` panel uses one editable message for the settings pages and
 - **MEDIA:** Add / Remove (Remove is shown only when custom media exists), Back. Only images and GIFs are accepted.
 - **START BUTTONS:** shows each of the four fixed slots as ON or OFF, with matching toggle buttons in two rows. Turning a button off deletes its saved slot. Turning it on asks for its text first and URL second; the original text format is preserved.
 
-All page changes and prompts edit the same panel. Back routes are fixed callback routes, not stored navigation state. Setup inputs and incomplete button text are held only in process memory and are not saved to MongoDB; only a completed caption, media file, button, or the About enabled setting is persisted. Successful changes immediately refresh the panel status. Incoming setup messages are deleted after processing. Telegram inline keyboards do not support a configurable fixed width.
+Navigation edits the active panel. Caption, media, button label, button URL and Join Message instructions arrive as separate italic messages without keyboards. Back targets are fixed by page and entry route. Prompts stay with that page until replaced or closed. A failed save leaves the original input available. Both parts of a custom button remain available until storage confirms the completed button. Telegram clients choose the displayed width.
 
 The About page content is maintained in the root-level `about.py` file. Its existing copy is unchanged. Future About copy edits can be made in `about.py` without changing the rest of the bot.
 
@@ -102,10 +103,18 @@ The only normal periodic outbound work is the 25-second getUpdates long poll, Mo
 
 New private /start registrations use a numeric users._id and registered=true. The original CSV and older user rows stay in place. Startup reads legacy members into a compact sorted array. Never run two versions against one database. Existing settings, statistics and GridFS content stay in their existing collections. Legacy Start fields can be split on opening Start settings, with the old record marked split. The bundled photo reference is keyed by bot ID and SHA-256 of the asset.
 
-The poller records join work in join_updates before advancing the offset. Successful processing removes contact details and templates and expires the receipt after two days. receipts tracks commands and callback/input outcomes. Partial editor inputs stay in memory. Reopen settings after a restart. A running command interrupted by a crash goes to review. Inspect review entries before attempting any manual action. The application does not guarantee exactly-once delivery if Telegram accepts a mutation and its reply is lost.
+The poller checkpoints joins in `join_updates` and accepted private updates in `receipts` before advancing the offset. Indexed receipt queues run up to four owner and four public handlers independently of approvals. Each destination has one active handler per lane. Owner cancellation interrupts setup waits and closes the broadcast in storage before waiting to send a reply. The queue reads MongoDB on arrival, completion and recovery. There is no idle scan.
+
+Only source references and routing data are needed to queue editor input. Up to 256 original input messages are held in memory. If input is unavailable, reopen the editor and resend the original. A new process sends interrupted session-bound work to review. A confirmed rate refusal can retain the exact outbound payload until retry, including formatted private content. Media uploads use a reference and digest. Protect access to the database and backups accordingly.
+
+`cooldowns` stores absolute retry deadlines. An explicit bot-wide signal covers all calls. Unscoped sends, edits, copies and pins share a deadline across chats. Other unscoped calls share a deadline by method. Telegram [documents a delay](https://core.telegram.org/bots/api#responseparameters) without a reliable scope field, so the bot cannot determine every implicit limit. An explicit chat or method hint narrows the gate. Already in-flight requests cannot be withdrawn.
+
+Inspect `join_updates` and `receipts` in review, active broadcast review jobs and `broadcast_reviews` before retrying manually. Compare the operation ID, stage, destination and confirmed message IDs against authorized chat history. A missing reply can mean Telegram accepted a mutation. Never automatically replay it. Completed receipts have a two-day TTL. New join and command review records and archived broadcast reviews have a 30-day TTL. Handle them before expiry. Active broadcast reviews stay open until resolved with /cancel. MongoDB TTL cleanup is asynchronous.
+
+Read [VERIFICATION.md](VERIFICATION.md) for the test scope and measured costs.
 
 ## Release and rollback
 
 The blueprint enables automatic deployment. Plan a controlled cutover with the old poller stopped before starting its replacement. A replacement waiting on a live lease will not report ready. Verify the Python override, MongoDB index privileges, a database backup and a tested restore on disposable data. Check for pending work and retain every active broadcast source.
 
-The previous revision is 1bc112bc60792484bbe72d0b673d433d83abc325. Stop writes and finish or reconcile pending operations before reverting. Old code cannot resume paged broadcasts or join receipts and rewrites the users collection on startup. Preserve a fresh backup, validate the combined registry against the legacy document limit and reconcile any post-cutover changes on a disposable copy first. Do not point an old binary at live data as a rollback shortcut. Prefer rolling forward with a compatible fix if jobs remain pending or the registry has outgrown a single document.
+The rollback point for this correction is `ebefb2fca1f14a59547a5735c0be245561bdc5fb`. Stop new work, allow pending receipts, broadcasts and deadlines to finish and stop the poller. Back up MongoDB and verify the restore on disposable data. Reconcile uncertain actions before reverting the correction commit on main. The older worker cannot consume the new waiting receipts or enforce shared cooldowns. Keep all collections and prefer a forward fix if work remains. Check readiness and single poller ownership after replacement.

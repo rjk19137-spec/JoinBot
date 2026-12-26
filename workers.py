@@ -71,10 +71,23 @@ class Joins:
 
         self.rows.create_index("expires", expireAfterSeconds=0)
         self.rows.create_index([("phase", 1), ("due", 1)])
-        self.rows.update_many(
-            {"phase": {"$in": ["approving", "sending"]}},
-            {"$set": {"phase": "review"}, "$unset": {"join": "", "saved": ""}},
-        )
+        # Keep IDs for reconciliation, never the message body, name or template.
+        for phase in ("approving", "sending"):
+            self.rows.update_many(
+                {"phase": phase},
+                [
+                    {
+                        "$set": {
+                            "phase": "review",
+                            "stage": phase,
+                            "destination": "$join.chat.id" if phase == "approving" else "$join.user_chat_id",
+                            "subject": "$join.from.id",
+                            "expires": datetime.now(timezone.utc) + timedelta(days=30),
+                        }
+                    },
+                    {"$unset": ["join", "saved"]},
+                ],
+            )
         threading.Thread(target=self._writer, name="join-commit", daemon=True).start()
         for row in self.rows.find({"phase": "count"}):
             self.slots.acquire()
@@ -189,7 +202,7 @@ class Joins:
             log.error("Join operation requires review")
             result = {"unknown": True}
         if result.get("wait"):
-            result = dict(result, due=self.clock() + result["wait"])
+            result = dict(result, due=result.get("until", self.clock() + result["wait"]))
         self.results.put((phase, row, result))
 
     def drain(self):
@@ -242,8 +255,17 @@ class Joins:
         update = {"$set": dict(values, phase=phase)}
         if phase in ("done", "review"):
             update["$unset"] = {"join": "", "saved": ""}
-            if phase == "done":
-                update["$set"]["expires"] = datetime.now(timezone.utc) + timedelta(days=2)
+            if phase == "review":
+                join = row["join"]
+                approval = row.get("outcome") == "unresolved"
+                update["$set"].update(
+                    stage="approving" if approval else "sending",
+                    destination=join["chat"]["id"] if approval else join.get("user_chat_id"),
+                    subject=join["from"]["id"],
+                )
+            update["$set"]["expires"] = datetime.now(timezone.utc) + timedelta(
+                days=30 if phase == "review" else 2
+            )
         return UpdateOne({"_id": row["_id"]}, update)
 
     def _commit(self, batch):
