@@ -11,15 +11,15 @@ python -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt
 python -m pip check
-python -m unittest discover -v
+python -m unittest discover -s Tests -v
 ```
 
 For the full tests and benchmark, run an isolated local mongod on loopback port 27081. They use random test databases and remove them after successful use. Keep real secrets out of the test environment.
 
 ```sh
-JOINBOT_LOCAL_TEST=1 python -m unittest discover -v
-python bench.py
-JOINBOT_LOCAL_TEST=1 python bench_network.py
+JOINBOT_LOCAL_TEST=1 python -m unittest discover -s Tests -v
+PYTHONPATH=. python Tests/bench.py
+JOINBOT_LOCAL_TEST=1 PYTHONPATH=. python Tests/bench_network.py
 ```
 
 For a matched baseline, put bench.py outside both checkouts and set PYTHONPATH to one checkout at a time. The harness times simulated Telegram calls and measures JSON and BSON payload bytes, excluding network framing. It does not contact Telegram.

@@ -21,7 +21,7 @@ jobs:
       - name: Compile bot source
         run: python -m compileall -q .
       - run: pip check
-      - run: python -m unittest discover -v
+      - run: python -m unittest discover -s Tests -v
         env:
           JOINBOT_LOCAL_TEST: "1"
     services:
