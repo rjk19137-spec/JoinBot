@@ -1,7 +1,7 @@
 """JoinBot's built-in About page. Edit this file to change About copy only."""
 
 ABOUT_TEMPLATE = (
-    "<b><u>ABOUT JOINBOT</u></b>\n\n<i>"
+    "<b>✨ ᴀʙᴏᴜᴛ ᴍᴇ</b>\n\n<i>"
     "<b>JoinBot helps channel and group owners manage incoming join requests automatically. "
     "It is designed to make joining easier for members and reduce manual work for administrators.</b>\n\n"
     "<b>ʜᴏᴡ ᴛᴏ ᴜsᴇ</b>\n"

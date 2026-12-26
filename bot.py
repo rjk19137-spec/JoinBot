@@ -52,7 +52,7 @@ for _handler in logging.getLogger().handlers:
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 MONGODB_URI = os.environ.get("MONGODB_URI", "").strip()
-DEFAULT_START = ("<b><u>WELCOME TO JOINBOT</u></b>\n\n"
+DEFAULT_START = ("✦ <b>𝐖𝐄𝐋𝐂𝐎𝐌𝐄 𝐓𝐎 𝐉𝐎𝐈𝐍 𝐁𝐎𝐓</b> ✦\n\n"
                  "<i>Hello {mention},\n\n{bot_mention} automatically approves join requests. "
                  "Add me as an administrator in your channel or group and grant permission to invite users.</i>")
 # OWNER_IDS accepts any number of comma-separated Telegram user IDs.
