@@ -15,8 +15,17 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.15.3"
       - name: Install dependencies
         run: pip install -r requirements.txt
       - name: Compile bot source
-        run: python -m compileall -q bot.py
+        run: python -m compileall -q .
+      - run: pip check
+      - run: python -m unittest discover -v
+        env:
+          JOINBOT_LOCAL_TEST: "1"
+    services:
+      mongo:
+        image: mongo:8.0
+        ports:
+          - 27081:27017

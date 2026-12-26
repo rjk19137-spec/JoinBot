@@ -5,6 +5,7 @@ import math
 import re
 import threading
 import time
+from itertools import islice
 from uuid import uuid4
 
 import requests
@@ -19,7 +20,7 @@ def request_once(http, token, method, payload, timeout, files=None):
     try:
         response = http.post(
             f"https://api.telegram.org/bot{token}/{method}",
-            timeout=timeout,
+            timeout=(5, timeout),
             allow_redirects=False,
             **args,
         )
@@ -29,25 +30,20 @@ def request_once(http, token, method, payload, timeout, files=None):
             result = {}
         if not isinstance(result, dict):
             result = {}
-        if result.get("ok") and "result" in result:
+        if result.get("ok") is True and "result" in result:
+            if method in {"approveChatJoinRequest", "pinChatMessage"} and result["result"] is not True:
+                return {"ok": False, "unknown": True}
             if method.startswith(("send", "copy")) and (
-                not isinstance(result["result"], dict)
-                or not result["result"].get("message_id")
+                not isinstance(result["result"], dict) or not result["result"].get("message_id")
             ):
                 return {"ok": False, "unknown": True}
             return result
         match = FLOOD.search(str(result.get("description", "")))
-        params = (
-            result.get("parameters")
-            if isinstance(result.get("parameters"), dict)
-            else {}
-        )
+        params = result.get("parameters") if isinstance(result.get("parameters"), dict) else {}
         limited = response.status_code == 429 or result.get("error_code") == 429
         values = [
             params.get("retry_after"),
-            match and match[1]
-            if response.status_code < 500 or result.get("ok") is False
-            else None,
+            match and match[1] if response.status_code < 500 or result.get("ok") is False else None,
         ]
         if limited or result.get("ok") is False:
             values.append(response.headers.get("Retry-After"))
@@ -62,6 +58,8 @@ def request_once(http, token, method, payload, timeout, files=None):
             return {"ok": False, "wait": 1}
         if result.get("ok") is False and response.status_code < 500:
             return result
+    except requests.ConnectTimeout:
+        return {"ok": False, "wait": 3, "connect_timeout": True}
     except requests.RequestException:
         log.warning("Telegram transport failure for %s", method)
     return {
@@ -71,18 +69,29 @@ def request_once(http, token, method, payload, timeout, files=None):
     }
 
 
-def retry(send, *args):
-    while True:
+def retry(send, *args, stop=None, cancel=None):
+    while not (stop and stop.is_set()) and not (cancel and cancel.is_set()):
         result = send(*args)
         if not result.get("wait"):
             return result
-        time.sleep(result["wait"])
+        if stop is None:
+            time.sleep(result["wait"])
+        else:
+            deadline = time.monotonic() + result["wait"]
+            while (delay := deadline - time.monotonic()) > 0:
+                if (cancel or stop).wait(min(delay, threading.TIMEOUT_MAX)):
+                    break
+    return {"ok": False, "cancelled": True}
 
 
 class Broadcasts:
     """Store IDs and keyboard only. A copy and its optional pin are separate steps."""
 
-    def __init__(self, collection, send, owners, clock=time.time):
+    def __init__(self, collection, send, owners, clock=time.time, stop=None):
+        self.stop = stop or threading.Event()
+        self.failed = False
+        self.pages = collection.database.broadcast_pages
+        self.cache = {}
         self.jobs = collection
         self.send = send
         self.owners = owners
@@ -94,10 +103,25 @@ class Broadcasts:
         if owner not in self.owners:
             return False
         source = message["message_id"]
+        generation = uuid4().hex
+        # Registry streams unique IDs. Preserve duplicate filtering for legacy callers.
+        stream = iter(dict.fromkeys(recipients) if isinstance(recipients, (list, tuple)) else recipients)
+        count = 0
+        try:
+            while chunk := list(islice(stream, 1024)):
+                self.pages.insert_one(
+                    {"_id": f"{generation}:{count // 1024}", "generation": generation, "ids": chunk}
+                )
+                count += len(chunk)
+        except Exception:
+            self.pages.delete_many({"generation": generation})
+            raise
+        if not count:
+            return False
         doc = dict(
             _id=owner,
             source=source,
-            ids=list(dict.fromkeys(recipients)),
+            total=count,
             markup=message.get("reply_markup"),
             pin=pin,
             state="active",
@@ -107,7 +131,7 @@ class Broadcasts:
             pin_failed=0,
             due=0,
             lease=0,
-            generation=uuid4().hex,
+            generation=generation,
             phase="copy",
         )
         try:
@@ -116,11 +140,13 @@ class Broadcasts:
                     "_id": owner,
                     "state": {"$in": ["done", "cancelled"]},
                     "source": {"$lt": source},
+                    "notice": {"$exists": False},
                 },
                 doc,
                 upsert=True,
             )
         except DuplicateKeyError:
+            self.pages.delete_many({"generation": generation})
             return False
         return True
 
@@ -131,18 +157,43 @@ class Broadcasts:
         )
 
     def cancel(self, owner):
-        result = self.jobs.update_one(
-            {"_id": owner, "state": {"$in": ["active", "review"]}},
-            {"$set": {"state": "cancelled"}, "$unset": {"ids": "", "markup": ""}},
+        result = self.jobs.find_one_and_update(
+            {"_id": owner, "$or": [{"state": {"$in": ["active", "review"]}}, {"notice": {"$exists": True}}]},
+            {"$set": {"state": "cancelled"}, "$unset": {"ids": "", "markup": "", "notice": ""}},
         )
         with self.lock:
             event = self.events.get(owner)
             if event:
                 event.set()
-        return bool(result.modified_count)
+        if result:
+            self.cleanup(result)
+        return bool(result)
+
+    def cleanup(self, job):
+        self.cache.pop(job["_id"], None)
+        if "total" in job:
+            self.pages.delete_many({"generation": job["generation"]})
+
+    def recipient(self, job, key):
+        index = job["index"]
+        if "total" not in job:
+            target = self.jobs.find_one(key, {"ids": {"$slice": [index, 1]}, "_id": 1})
+            return target["ids"] if target else None
+        if index == job["total"]:
+            return []
+        page, offset = divmod(index, 1024)
+        name = f"{job['generation']}:{page}"
+        chunk = self.cache.get(job["_id"])
+        if not chunk or chunk["_id"] != name:
+            chunk = self.pages.find_one({"_id": name})
+            if not chunk or offset >= len(chunk["ids"]):
+                self.jobs.update_one(key, {"$set": {"state": "review"}})
+                return None
+            self.cache[job["_id"]] = chunk
+        return [chunk["ids"][offset]]
 
     def recover(self):
-        for row in self.jobs.find({"state": "active"}, {"_id": 1}):
+        for row in self.jobs.find({"$or": [{"state": "active"}, {"notice": {"$exists": True}}]}, {"_id": 1}):
             owner = row["_id"]
             if owner in self.owners:
                 self.start(owner)
@@ -158,13 +209,19 @@ class Broadcasts:
         threading.Thread(target=self._worker, args=(owner, event), daemon=True).start()
 
     def _worker(self, owner, event):
-        while True:
+        while not self.stop.is_set():
             event.clear()
             try:
                 due = self.run(owner)
             except PyMongoError:
-                log.exception("Broadcast checkpoint unavailable")
+                log.warning("Broadcast checkpoint unavailable")
                 due = self.clock() + 3
+            except Exception:
+                self.failed = True
+                log.error("Broadcast worker stopped for review")
+                with self.lock:
+                    self.events.pop(owner, None)
+                return
             if due is None:
                 with self.lock:
                     if event.is_set():
@@ -175,10 +232,14 @@ class Broadcasts:
 
     def run(self, owner):
         active = {"_id": owner, "state": "active"}
-        while owner in self.owners:
-            job = self.jobs.find_one(active, {"ids": 0})
+        while owner in self.owners and not self.stop.is_set():
+            job = self.jobs.find_one(
+                {"_id": owner, "$or": [{"state": "active"}, {"notice": {"$exists": True}}]}, {"ids": 0}
+            )
             if not job:
                 return
+            if job.get("notice"):
+                return self.notice(job)
             due = max(job["lease"], job["due"])
             if due > self.clock():
                 return due
@@ -192,43 +253,40 @@ class Broadcasts:
             )
             if job.get("flight"):
                 # A crashed sender might have succeeded. Never blindly replay it.
-                if self.jobs.update_one(
-                    key, {"$set": {"state": "review"}}
-                ).matched_count:
-                    self.notice(
-                        job,
-                        "Delivery status is uncertain. Review the broadcast before sending again. Use /cancel to close it.",
-                    )
-                return
-            phase = job["phase"]
-            target = self.jobs.find_one(
-                key, {"ids": {"$slice": [job["index"], 1]}, "_id": 1}
-            )
-            if not target:
+                self.jobs.update_one(
+                    key,
+                    {
+                        "$set": {
+                            "state": "review",
+                            "notice": "Delivery status is uncertain. Check the broadcast before sending again. Use /cancel to close it.",
+                        }
+                    },
+                )
                 continue
-            if not target["ids"]:
+            phase = job["phase"]
+            target = self.recipient(job, key)
+            if target is None:
+                return
+            if not target:
+                pinned = job["delivered"] - job["pin_failed"] if job["pin"] else 0
                 summary = (
                     f"✨ Broadcast completed. Delivered: {job['delivered']:,}. "
-                    f"Failed: {job['failed']:,}. Pin failures: {job['pin_failed']:,}. "
+                    f"Failed: {job['failed']:,}. Pinned: {pinned:,}. Pin failures: {job['pin_failed']:,}. "
                     f"Total registered: {job['index']:,}."
                 )
                 if self.jobs.update_one(
                     key,
-                    {"$set": {"state": "done"}, "$unset": {"ids": "", "markup": ""}},
+                    {"$set": {"state": "done", "notice": summary}, "$unset": {"ids": "", "markup": ""}},
                 ).matched_count:
-                    self.notice(job, summary)
-                return
-            uid = target["ids"][0]
+                    self.cleanup(job)
+                continue
+            uid = target[0]
             if phase == "pin":
                 method = "pinChatMessage"
-                payload = dict(
-                    chat_id=uid, message_id=job["copied"], disable_notification=True
-                )
+                payload = dict(chat_id=uid, message_id=job["copied"], disable_notification=True)
             else:
                 method = "copyMessage"
-                payload = dict(
-                    chat_id=uid, from_chat_id=owner, message_id=job["source"]
-                )
+                payload = dict(chat_id=uid, from_chat_id=owner, message_id=job["source"])
                 if job.get("markup"):
                     payload["reply_markup"] = job["markup"]
             flight = uuid4().hex
@@ -243,22 +301,32 @@ class Broadcasts:
                 },
             ).matched_count:
                 continue
+            if self.stop.is_set():
+                self.jobs.update_one(dict(active, flight=flight), {"$set": {"flight": None, "lease": 0}})
+                return
             result = self.send(method, payload, 35)
+            if result.get("cancelled"):
+                self.jobs.update_one(dict(active, flight=flight), {"$set": {"flight": None, "lease": 0}})
+                return
             change = {"lease": 0, "due": 0, "flight": None}
             increments = {}
             if result.get("wait"):
                 change["due"] = self.clock() + result["wait"]
             elif result.get("unknown") or (
-                phase == "copy"
-                and result.get("ok")
-                and not (result.get("result") or {}).get("message_id")
+                phase == "copy" and result.get("ok") and not (result.get("result") or {}).get("message_id")
             ):
-                change.update(state="review", flight=flight)
+                change.update(
+                    state="review",
+                    flight=flight,
+                    notice="Delivery is unconfirmed. Check the broadcast before sending again. Use /cancel to close it.",
+                )
             else:
                 if phase == "copy":
                     increments["delivered" if result.get("ok") else "failed"] = 1
-                elif not result.get("ok"):
-                    increments["pin_failed"] = 1
+                    if result.get("ok"):
+                        change["copied"] = result["result"]["message_id"]
+                else:
+                    increments["pinned" if result.get("ok") else "pin_failed"] = 1
                 if phase == "copy" and job["pin"] and result.get("ok"):
                     change.update(phase="pin", copied=result["result"]["message_id"])
                 else:
@@ -267,37 +335,58 @@ class Broadcasts:
             update = {"$set": change}
             if increments:
                 update["$inc"] = increments
-            if not self.jobs.update_one(
-                dict(active, flight=flight), update
-            ).matched_count:
-                return
-            if change.get("state") == "review":
-                self.notice(
-                    job,
-                    f"Delivery to {uid} is unconfirmed. Review it before sending again. Use /cancel to close this broadcast.",
-                )
-                return
+            while True:
+                try:
+                    self.jobs.update_one(dict(active, generation=job["generation"], flight=flight), update)
+                    break
+                except PyMongoError:
+                    if self.stop.wait(3):
+                        return
             if change["due"]:
                 return change["due"]
 
-    def notice(self, job, text):
+    def notice(self, job):
+        """Recover the final notification independently from recipient delivery."""
         owner = job["_id"]
-        if job.get("progress"):
-            retry(
-                self.send,
-                "editMessageText",
-                {
-                    "chat_id": owner,
-                    "message_id": job["progress"],
-                    "text": f"<i>{text}</i>",
-                    "parse_mode": "HTML",
-                },
-                35,
+        key = {"_id": owner, "generation": job["generation"], "notice": job["notice"]}
+        if job.get("notifying"):
+            # An interrupted notification may already be visible.
+            if self.clock() < job["notice_lease"]:
+                return job["notice_lease"]
+            self.jobs.update_one(
+                dict(key, notifying=True), {"$unset": {"notice": ""}, "$set": {"report": "review"}}
             )
             return
-        retry(
-            self.send,
-            "sendMessage",
-            {"chat_id": owner, "text": f"<i>{text}</i>", "parse_mode": "HTML"},
-            35,
-        )
+        if job.get("notice_due", 0) > self.clock():
+            return job["notice_due"]
+        if not self.jobs.update_one(
+            dict(key, notifying={"$ne": True}, notice_due=job.get("notice_due")),
+            {"$set": {"notifying": True, "notice_lease": self.clock() + 90}},
+        ).matched_count:
+            return
+        payload = {"chat_id": owner, "text": f"<i>{job['notice']}</i>", "parse_mode": "HTML"}
+        method = "sendMessage"
+        if job.get("progress"):
+            method = "editMessageText"
+            payload["message_id"] = job["progress"]
+        result = self.send(method, payload, 35)
+        if result.get("cancelled"):
+            self.jobs.update_one(key, {"$set": {"notifying": False}})
+            return
+        if result.get("wait"):
+            due = self.clock() + result["wait"]
+            self.jobs.update_one(key, {"$set": {"notifying": False, "notice_due": due}})
+            return due
+        if (
+            method == "editMessageText"
+            and not result.get("ok")
+            and result.get("error_code") == 400
+            and (
+                "not found" in result.get("description", "").lower()
+                or "can't be edited" in result.get("description", "").lower()
+            )
+        ):
+            self.jobs.update_one(key, {"$unset": {"progress": ""}, "$set": {"notifying": False}})
+            return self.clock()
+        state = "sent" if result.get("ok") else ("review" if result.get("unknown") else "failed")
+        self.jobs.update_one(key, {"$unset": {"notice": "", "notifying": ""}, "$set": {"report": state}})

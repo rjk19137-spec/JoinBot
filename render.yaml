@@ -4,6 +4,9 @@ services:
     runtime: python
     plan: free
     branch: main
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.15.3"
     buildCommand: pip install -r requirements.txt
     startCommand: gunicorn -w 1 -b 0.0.0.0:$PORT bot:app
     healthCheckPath: /health
