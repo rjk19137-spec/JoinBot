@@ -851,7 +851,7 @@ class Local(unittest.TestCase):
                 ]
             )
             bot.drain()
-        self.assertTrue(any("STATISTICS" in p.get("text", "") for method, p in self.calls))
+        self.assertTrue(any("sᴛᴀᴛɪsᴛɪᴄs" in p.get("text", "") for method, p in self.calls))
         self.assertEqual(self.db.receipts.find_one({"_id": 902})["state"], "cancelled")
         self.assertFalse(signal.is_set())
 

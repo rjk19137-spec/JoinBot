@@ -868,6 +868,9 @@ def _input_prompt(uid, text):
     return result
 
 
+_PANEL_CAPS = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ")
+
+
 def _open_setup(setup):
     uid, kind = setup["chat_id"], setup["kind"]
     parent = "buttons" if kind == "button" else kind
@@ -888,7 +891,7 @@ def _open_setup(setup):
         {
             "chat_id": uid,
             "message_id": setup["message_id"],
-            "text": f"<b><u>EDIT {title}</u></b>\n\n<i>{body}</i>",
+            "text": f"<b><u>Eᴅɪᴛ {title.translate(_PANEL_CAPS)}</u></b>\n\n<i>{body}</i>",
             "parse_mode": "HTML",
             "reply_markup": _route(
                 {"inline_keyboard": [[{"text": "❮❮ ʙᴀᴄᴋ", "callback_data": "startcfg:" + parent}]]}, uid
@@ -1031,10 +1034,10 @@ def _start_panel_text(page="main", notice=None):
     caption_state = "Added ✅" if caption and caption.get("text") is not None else "Default ✨"
     media_state = "Added ✅" if media and media.get("content_type") else "None ❌"
     if page == "caption":
-        body = ("<b><u>CAPTION</u></b>\n\n"
+        body = ("<b><u>Cᴀᴘᴛɪᴏɴ</u></b>\n\n"
                 "<i>Edit the welcome caption or restore the default text for /start.</i>")
     elif page == "media":
-        body = ("<b><u>MEDIA</u></b>\n\n"
+        body = ("<b><u>Mᴇᴅɪᴀ</u></b>\n\n"
                 "<i>Choose an image or GIF to display with your welcome message.</i>")
     elif page == "buttons":
         states = []
@@ -1042,11 +1045,11 @@ def _start_panel_text(page="main", notice=None):
             item = buttons[index] if index < len(buttons) else {}
             state = "ON ✅" if _start_button_enabled(item) else "OFF ❌"
             states.append(f"<i>Button {index + 1}: <b><i>{state}</i></b></i>")
-        body = ("<b><u>START BUTTONS</u></b>\n\n"
+        body = ("<b><u>Sᴛᴀʀᴛ ʙᴜᴛᴛᴏɴs</u></b>\n\n"
                 "<i>Choose which buttons appear below your welcome message.</i>\n\n" + "\n".join(states))
     else:
         about_state = "Enabled ✅" if _about_enabled() else "Disabled ❌"
-        body = ("<b><u>START MESSAGE</u></b>\n\n"
+        body = ("<b><u>Sᴛᴀʀᴛ ᴍᴇssᴀɢᴇ</u></b>\n\n"
                 "<i>Customize your bot's start message using the following options.</i>\n\n"
                 f"<i>Caption: <b><i>{caption_state}</i></b></i>\n"
                 f"<i>Media: <b><i>{media_state}</i></b></i>\n"
@@ -1205,7 +1208,7 @@ def is_global_admin(user_id):
 def _send_owner_commands_panel(chat_id, user_id):
     """Send the fresh command panel first, then clean up the previous panel."""
     panel_text = (
-        "<i><b><u>OWNER COMMANDS</u></b>\n\n"
+        "<i><b><u>Oᴡɴᴇʀ ᴄᴏᴍᴍᴀɴᴅs</u></b>\n\n"
         "<b>/start</b> — Show the welcome message\n"
         "<b>/settings</b> — Open bot settings\n"
         "<b>/setstart</b> — Configure the Start message\n"
@@ -1288,12 +1291,12 @@ def _settings_keyboard(page="main", back_to_settings=True):
 def _settings_page_text(page="main"):
     if page == "join":
         state = "Enabled ✅" if get_join_message() else "Not Set ❌"
-        return ("<b><u>JOIN MESSAGE</u></b>\n\n"
+        return ("<b><u>Jᴏɪɴ ᴍᴇssᴀɢᴇ</u></b>\n\n"
                 f"<i>Status: <b>{state}</b></i>\n\n"
                 "<i>Manage the message delivered after a join request is approved.</i>")
-    return ("<b><u>SETTINGS</u></b>\n\n"
-            f"<i>✰ Name: {_bot_mention()}</i>\n\n"
-            "<i>Manage the welcome message and the message sent after approval.</i>")
+    return ("<b><u>Sᴇᴛᴛɪɴɢs</u></b>\n\n"
+            f"<i>✰ ɴᴀᴍᴇ: {_bot_mention()}</i>\n\n"
+            "<i>Configure Bot Settings Using the Buttons Below.</i>")
 
 
 def _show_settings_panel(chat_id, user_id, page="main", direct=False):
@@ -1334,7 +1337,7 @@ def _command(uid, user, command):
         mins = rem // 60
         user_count = registry.count()
         lines = [
-            "<b><u>JOINBOT STATISTICS</u></b>",
+            "<b><u>Jᴏɪɴʙᴏᴛ sᴛᴀᴛɪsᴛɪᴄs</u></b>",
             "",
             f"🗄️ <i>Database</i>  <b>{'🟢 Connected' if mongo_ready else '🔴 Unavailable'}</b>",
             f"👥 <i>Registered users</i>  <b>{user_count:,}</b>",

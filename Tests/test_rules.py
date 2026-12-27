@@ -146,7 +146,12 @@ class Screens(unittest.TestCase):
             ),
         ]
         for text in internal_panels:
-            self.assertRegex(text, r"^<b><u>[A-Z ]+</u></b>\n\n<i>")
+            self.assertRegex(text, r"^<b><u>[A-Z][ᴀʙᴄᴅᴇғɢʜɪᴊᴋʟᴍɴᴏᴘǫʀsᴛᴜᴠᴡxʏᴢ ]+</u></b>\n\n<i>")
+
+        with patch.object(bot, "_bot_mention", return_value='<a href="https://t.me/TestBot">Test</a>'):
+            self.assertEqual(bot._settings_page_text(),
+                             '<b><u>Sᴇᴛᴛɪɴɢs</u></b>\n\n<i>✰ ɴᴀᴍᴇ: <a href="https://t.me/TestBot">Test</a></i>\n\n'
+                             '<i>Configure Bot Settings Using the Buttons Below.</i>')
 
         # Public Start and About retain their original branded headings.
         self.assertTrue(
